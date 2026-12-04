@@ -53,6 +53,10 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
           float* out, int out_stride, void* st);
 // out[t][r] = W[r] . y[t] for t < T: W in the split Q8_0 layout [rows][cols], y q8_1 rows of cols
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
+#if FNX_Q35
+// a Q6_K matrix as int8 values less 32 and an f32 scale per 16 columns (model.cpp, Up::q6k_split16): the output head
+void q16_gemv(const int8_t* q, const float* d16, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
+#endif
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
 void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st);   // the same, bf16 weights

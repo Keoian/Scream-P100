@@ -89,6 +89,7 @@ private:
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
     int converted_ = 0;
     int merged_ = 0;     // merged tensors read as their two parts (split_merged_tensors)
+    int kept_exact_ = 0;   // Qwen4-35B-A3B: tensors left as the file has them (gguf.cpp)
     void load_shard(const std::string& path, bool meta);
     void split_merged_tensors();
     void convert_small_tensors();

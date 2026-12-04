@@ -76,9 +76,13 @@ template <typename F> __device__ __forceinline__ F q8s_pick(int s, F a, F b, F c
 // loops as before (held per row in registers they cost the 16-row path ~30-80%)
 // block bx of the launch (a kernel of its own, or part of a launch shared with other work: k_q8s_ab)
 // X, TC: the dot product's form and the loop (above); k_q8s takes its kernel's, the other users vmad and the loop as before
-template <int T, int Q8S_R, bool SPLIT, bool SEG, int X = 0, int TC = q8s_tc0(T, Q8S_R)>
+// S16 (Qwen4-35B-A3B's Q6_K output head, Up::q6k_split16): the weights' scale is an f32 per 16 columns (a Q6_K sub-block's d sc,
+// the int8 its value less 32) at g.d[0], cols / 16 a row, instead of an f16 per 32: a lane's step is 16 columns, so each step's
+// integer sum takes its own scale and the sums are the Q6_K values' exactly. One matrix (no SEG).
+template <int T, int Q8S_R, bool SPLIT, bool SEG, int X = 0, int TC = q8s_tc0(T, Q8S_R), bool S16 = false>
 __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, const block_q8_1* __restrict__ y,
                                           const int8_t* __restrict__ tq, const float* __restrict__ td, int bx) {
+    static_assert(!(S16 && SEG), "the per-16 scales: one matrix");
     constexpr int Q8S_ROWS = Q8S_THREADS / 32 * Q8S_R;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = bx * Q8S_ROWS + warp * Q8S_R, nb = cols / 32;
@@ -95,6 +99,11 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
     }
     auto wq = [&](int r) { return SEG ? qr[r] : g.q[0] + (size_t) min(row0 + r, rows - 1) * cols; };
     auto wd = [&](int r) { return SEG ? dr[r] : g.d[0] + (size_t) min(row0 + r, rows - 1) * nb; };
+    // the scale of row r's columns c .. c + 15
+    auto wsc = [&](int r, int c) -> float {
+        if constexpr (S16) return __ldg(reinterpret_cast<const float*>(g.d[0]) + (size_t) min(row0 + r, rows - 1) * (cols / 16) + (c >> 4));
+        else return __half2float(__ushort_as_half(__ldg(wd(r) + (c >> 5))));
+    };
     float acc[Q8S_R][T];
 #pragma unroll
     for (int r = 0; r < Q8S_R; ++r)
@@ -113,7 +122,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
 #pragma unroll
             for (int r = 0; r < Q8S_R; ++r) {
                 w[r] = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-                dw[r] = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+                dw[r] = wsc(r, c);
             }
 #pragma unroll
             for (int t0 = 0; t0 < T; t0 += TC) {
@@ -180,7 +189,7 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         for (int r = 0; r < Q8S_R; ++r) {
             if (row0 + r >= rows) break;
             const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-            const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+            const float dw = wsc(r, c);
 #pragma unroll
             for (int t = 0; t < T; ++t) {
                 int s = dp4a_x<X>(w.x, a[t][0], 0);
@@ -207,10 +216,10 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
         }
 }
 
-template <int T, int Q8S_R, bool SPLIT, bool SEG, int X = q8s_x(T, Q8S_R), int TC = q8s_tc(T, Q8S_R)>
+template <int T, int Q8S_R, bool SPLIT, bool SEG, int X = q8s_x(T, Q8S_R), int TC = q8s_tc(T, Q8S_R), bool S16 = false>
 __global__ void __launch_bounds__(Q8S_THREADS) k_q8s(const Q8Segs g, int rows, int cols, const block_q8_1* __restrict__ y,
                                                     const int8_t* __restrict__ tq, const float* __restrict__ td) {
-    q8s_block<T, Q8S_R, SPLIT, SEG, X, TC>(g, rows, cols, y, tq, td, blockIdx.x);
+    q8s_block<T, Q8S_R, SPLIT, SEG, X, TC, S16>(g, rows, cols, y, tq, td, blockIdx.x);
 }
 
 // The shared expert inside the routed experts' launches (no second stream): its gate|up as extra blocks of the router's
