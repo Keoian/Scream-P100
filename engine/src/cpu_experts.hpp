@@ -17,7 +17,8 @@ namespace fnx {
 namespace cpux {
 
 // ggml's type numbers (ggml.h), the ones a row decoder exists for
-enum : uint32_t { T_Q4_0 = 2, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_NL = 20 };
+enum : uint32_t { T_Q4_0 = 2, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_NL = 20,
+                  T_Q6_KH = 46 };   // 46: a Q6_K half block, 128 values in 106 bytes (gguf.hpp; Qwen4-35B-A3B's down experts)
 
 bool have_simd();                            // AVX2, FMA and F16C on this CPU (without them the decoders are ggml's scalar steps)
 bool type_ok(uint32_t type, int n);          // a row of n values of this type can be decoded

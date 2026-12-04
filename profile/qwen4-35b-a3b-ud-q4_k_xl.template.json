@@ -35,6 +35,7 @@
   "FNX_CLOCK_K": "3",
   "FNX_COPY_BLOCKS": "16",
   "FNX_COPY_THREADS": "256",
+  "FNX_CPU_EXPERTS": "1",
   "FNX_DMA_SPLIT": "2",
   "FNX_DRAFT_CALL_MS": "1.5",
   "FNX_DRAFT_MIN_P": "0.7",

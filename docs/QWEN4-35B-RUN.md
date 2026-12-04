@@ -10,7 +10,11 @@ had and upstream does not:
 - **pictures**: Strata's encoder on the CPU with Unsloth's `mmproj-BF16.gguf` and a vocabulary-only copy of the model (the
   encoder does not know the tokenizer name `qwen4`; `engine-q35/qwen4_vocab_gguf.py`);
 - **the 8-bit file** (Q8_0): 7 GiB of its least-used experts in RAM, computed on the CPU when picked (`gu_chunk_q8`), its
-  files read through the page cache (`FNX_KEEP_PAGE_CACHE=1`).
+  files read through the page cache (`FNX_KEEP_PAGE_CACHE=1`);
+- **the CPU path for the 4-bit file** (`FNX_CPU_EXPERTS=1`): `cpu_experts.cpp` reads the Q6_K half blocks (`T_Q6_KH`) the
+  cards hold (`ref_q6_kh`, `simd_q6_kh`: the Q6_K decoder's values, bit for bit), so an expert whose slot a long chat's K/V
+  has taken is computed on the CPU instead of copied back;
+- **1M context** on both quants (`qwen4-setup.sh --1m`, below).
 
 ## Set up
 
@@ -24,7 +28,8 @@ bash qwen4-setup.sh DATA --quant q4 --pictures   # 37 GB of files, the tokenizer
 bash run.sh DATA --config DATA/profile-qwen4-q4.json            # http://127.0.0.1:8080/v1 ; --host 0.0.0.0 for the LAN
 ```
 
-`--quant q8` takes the Q8_0 file instead (60 GB, `DATA/profile-qwen4-q8.json`). `--no-download` only checks the files
+`--quant q8` takes the Q8_0 file instead (60 GB, `DATA/profile-qwen4-q8.json`). `--1m` writes
+`DATA/profile-qwen4-<quant>-1m.json` beside it (a context of 1,048,576). `--no-download` only checks the files
 (`DATA/models/qwen4-35b-a3b/UD-Q4_K_XL/`, `Q8_0/`, `mmproj-BF16.gguf`). `qwen4-setup.sh` applies `engine-q35/serve_qwen4.py`
 to that Strata checkout (Qwen4's effort words behind the config's `"family": "qwen4"`; a Flash-Next config on the same
 checkout runs as before). The draft layer is the file's own block 40 (`--mtp nextn`): there is nothing to prepare.
@@ -32,8 +37,14 @@ Upstream's `setup.sh DATA --model qwen4_35b` still works here (4-bit, no picture
 
 ## The two configs
 
-- `profile/qwen4-35b-a3b-ud-q4_k_xl.template.json` (4-bit): upstream's 768k profile. Every expert on the cards at the
-  start; the K/V pool has 164,928 positions of its own and borrows the coldest expert slots as a chat grows, up to 828,096.
+- `profile/qwen4-35b-a3b-ud-q4_k_xl.template.json` (4-bit): upstream's 768k profile with `FNX_CPU_EXPERTS=1`. Every expert
+  on the cards at the start; the K/V pool has 164,928 positions of its own and borrows the coldest expert slots as a chat
+  grows, up to 828,096; the experts it pushes out are computed on the CPU (AVX2; on a box with slow CPUs delete the line:
+  they are then copied to the cards when picked).
+- `--1m` on 4-bit: prompt chunks of 1,024 rows (`FNX_PF_ROWS`) and a 384 MiB reserve (`FNX_ARENA_RESERVE_MIB`) leave the
+  K/V pool 395,136 positions of its own and a reach of 1,058,304 (only the pool of layers 24-39 lends, 4.4 GiB a card).
+  Short reads are a fifth slower with the smaller chunks (1,440 against 1,786 tok/s), so it is a profile of its own.
+- `--1m` on 8-bit: the same profile with `--max-context 1048576` (its experts are one pool; the reach is 1,324,224).
 - `profile/qwen4-35b-a3b-q8_0.template.json` (8-bit): the arena with 7 GiB of the experts in RAM by
   `engine/data/expert-routes-qwen4-35b.bin` (their use counted on our prompts), misses on the CPU (`FNX_CPU_EXPERTS=1`, AVX2;
   on a box with slow CPUs delete the line: they are then copied to the cards when picked), the prompt path borrowing expert
@@ -51,7 +62,15 @@ Strata v0.2.9 server, three rounds with a fresh load each (means), tok/s:
 | **8-bit**, this branch | **106.7** | **211 / 228** | **1,709** | **99.0** | 2.64 s, 58 |
 | stock llama.cpp 72a780e, 4-bit (one run) | 43.4 | 44 / 44 | 504 | 38.0 | |
 
-A cold 200,065-token read on 4-bit: 1,678 tok/s, then 104.9 tok/s written (one run). Both configs pass a functional check
+A cold 200,065-token read on 4-bit: 1,678 tok/s, then 104.9 tok/s written (one run).
+
+A cold read of 938,595 tokens with the `--1m` profiles, then 300 tokens, then a second turn (one run each):
+
+| | read | writing at that depth | the second turn |
+|---|---:|---:|---|
+| 4-bit, 1M profile | 909 tok/s | 69.3 tok/s (60.8 without the CPU path) | 28 tokens read, 938,894 reused, 71.2 tok/s |
+| 8-bit, 1M profile | 1,284 tok/s | 69.8 tok/s | 28 read, 938,894 reused, 59.2 tok/s |
+ Both configs pass a functional check
 through the server (an answer without thinking, a tool call, the answer after its result, a second turn of a chat, a
 "medium" effort request).
 
@@ -59,3 +78,14 @@ Against llama.cpp on the CPU over 4,995 positions (the same GGUF): top-1 91.75 %
 6.311); with upstream's conversions 92.43 %, 0.053, 6.332. The difference is inside what the order of a sum does to this
 measure here: our earlier port moved from 0.055 to 0.065 between two and four lanes a gate/up row, the same values in
 another order.
+
+## Tried here without a gain (4 Dec, one run each unless said)
+
+- The draft planner's starting costs at this model's own (11.6 / 2.3 / 0.85 ms), a lower floor on a draft's probability
+  (0.5, 0.35, none), `--spec 6`, the fitted stop tables, the English draft vocabulary: all within a run's scatter.
+- Prompt chunks of 5,120 and 6,144 rows: the read stays at 1,781-1,785 tok/s and the K/V pool has less.
+- A DFlash 2 drafter in place of the MTP layer (RadixArk/Qwen4-35B-A3B-Dflash2, foobarbif's GGUF), measured in llama.cpp
+  72a780e on the same cards and file: 2.21 / 2.29 tokens a round with 4 / 7 drafts against the MTP layer's 2.34 with 3 on
+  bench.py's prompts; more on Python (3.12 against 2.71), less on documents and in Slovenian. Not ported.
+- The cards' application clocks pinned (`nvidia-smi -ac 715,1328`): reads +1.8 % in three interleaved rounds (1,833
+  against 1,801 tok/s), writing the same. A setting of the box, not of this repository.
