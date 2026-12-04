@@ -210,6 +210,17 @@ void Gguf::convert_small_tensors() {
             else conv::repack_q6_k_halves(t, owned_.back()), ++q6h;
             continue;
         }
+        // Qwen4-35B-A3B's output head (Q6_K), token embedding (IQ4_NL) and n-gram projections (BF16) stay as the file has them: the
+        // engine reads the head through the q8s kernels with a scale per 16 columns (Up::q6k_split16, the same values), the host
+        // decodes IQ4_NL token rows, and the projections run from bf16. FNX_Q35_CONVERT=1: all four to Q8_0 as before (not exact)
+        static const bool q35_convert = std::getenv("FNX_Q35_CONVERT") && std::atoi(std::getenv("FNX_Q35_CONVERT")) != 0;
+        if (merged_ > 0 && !q35_convert) {
+            const bool head = t.name == "output.weight" && t.type == T_Q6_K, tok = t.name == "token_embd.weight" && t.type == T_IQ4_NL;
+            const size_t nl = t.name.size();
+            const bool ple = t.type == T_BF16 && ((nl > 15 && t.name.compare(nl - 15, 15, ".ple_key.weight") == 0) ||
+                                                  (nl > 17 && t.name.compare(nl - 17, 17, ".ple_value.weight") == 0));
+            if (head || tok || ple) { ++kept_exact_; continue; }
+        }
         const uint32_t want = conv::wanted_type(t.name, draft);
         if (want == 0xFFFFFFFFu || want == t.type) continue;
         owned_.emplace_back();
@@ -217,6 +228,7 @@ void Gguf::convert_small_tensors() {
         ++converted_;
     }
     std::fprintf(stderr, "gguf: %d dense/small tensors converted to Q8_0/F32 at load (the file's routed experts keep their types)\n", converted_);
+    if (kept_exact_) std::fprintf(stderr, "gguf: %d tensors (the output head, the token embedding, the n-gram projections) kept as the file has them\n", kept_exact_);
     if (q6n) std::fprintf(stderr, "gguf: FNX_Q6K_Q8: %d Q6_K expert tensors read as Q8_0 (not exact)\n", q6n);
     if (q6h) std::fprintf(stderr, "gguf: %d Q6_K expert tensors repacked as half blocks (the same values)\n", q6h);
 }
@@ -447,7 +459,10 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
         if (pf < 0) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
         plain_fd_.push_back(pf);
         // a file system without O_DIRECT (tmpfs) is read through the page cache: the same bytes, only slower
-        const int df = ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
+        // FNX_KEEP_PAGE_CACHE=1 (model.cpp): read through the page cache as well, so the next load finds the files there
+        static const bool cached = std::getenv("FNX_KEEP_PAGE_CACHE") && std::atoi(std::getenv("FNX_KEEP_PAGE_CACHE")) != 0;
+        if (cached) errno = EINVAL;
+        const int df = cached ? -1 : ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
         if (df < 0 && errno != EINVAL) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
         no_direct |= df < 0;
         direct_fd_.push_back(df);

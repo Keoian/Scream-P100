@@ -1672,7 +1672,17 @@ void prof_collect(int T) {
 }
 
 // out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
+// a layer-1 n-gram matrix on the window's n-gram rows (b.ple_emb; b.xq their q8_1 copy): the Q8_0 path, or bf16 rows as the file
+// has them (Qwen4-35B-A3B UD-Q4_K_XL) on the float rows
+void Engine::ple_dense(const DW& W, CardBuf& b, float* out, int T) {
+    if (W.type == T_BF16 && W.p) gemv_bf16((const uint16_t*) W.p, b.ple_emb, out, W.n_out, W.n_in, T, b.st);
+    else dense(W, b.xq, out, b, T);
+}
+
 void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
+#if FNX_Q35
+    if (W.s.q && W.type == T_Q6_K) return q16_gemv(W.s.q, reinterpret_cast<const float*>(W.s.d), W.n_out, W.n_in, y, out, W.n_out, T, b.st);
+#endif
     if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
     else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
 }
@@ -1988,8 +1998,8 @@ void Engine::enqueue(int T, bool dumps) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                ple_dense(w.ple_key, b, b.ple_key, T);
+                ple_dense(w.ple_value, b, b.ple_val, T);
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
@@ -2070,8 +2080,8 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                ple_dense(w.ple_key, b, b.ple_key, T);
+                ple_dense(w.ple_value, b, b.ple_val, T);
                 for (int r = 0; r < T; ++r)   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
@@ -2154,8 +2164,8 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                ple_dense(w.ple_key, b, b.ple_key, T);
+                ple_dense(w.ple_value, b, b.ple_val, T);
                 for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,

@@ -657,6 +657,20 @@ void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, i
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
 }
+// a layer-1 n-gram matrix (ple_key, ple_value): the split Q8_0 layout, or bf16 rows as the file has them (W.type T_BF16, W.p)
+void pf_dense_ple(Engine::Pf& p, const DW& W, const float* x, int C, float* out, cudaStream_t s) {
+    if (W.s.q) return pf_dense(p, W.s, W.n_out, W.n_in, x, C, out, W.n_out, s);
+    if (W.type != T_BF16 || !W.p) throw std::runtime_error("prefill: an n-gram matrix that is neither Q8_0 nor BF16");
+    const int rows = W.n_out, cols = W.n_in;
+    if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
+    k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
+    const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);
+    for (int r0 = 0; r0 < rows; r0 += slice) {
+        const int nr = std::min(slice, rows - r0);
+        k_bf16_f16<<<grid_for((size_t) nr * cols), 256, 0, s>>>((const uint16_t*) W.p + (size_t) r0 * cols, (size_t) nr * cols, p.wh);
+        pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, W.n_out, s);
+    }
+}
 // out = W . x, f32 weights [rows][cols] and activations
 void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo) {
     const float one = 1.0f, zero = 0.0f;
@@ -1695,8 +1709,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                         hc_write(p.R, p.bo_f, p.inj_f, C, s);
                         apply = false;
-                        pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
-                        pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                        pf_dense_ple(p, w.ple_key, p.ple_emb, C, p.ple_key, s);
+                        pf_dense_ple(p, w.ple_value, p.ple_emb, C, p.ple_val, s);
                         for (int g = 0; g < ng; ++g) {
                             const int q0 = g * MAXT, Tg = std::min(MAXT, C - q0);
                             ple_post(p.R + (size_t) q0 * D, p.ple_key + (size_t) q0 * D, p.ple_val + (size_t) q0 * N, w.ple_norm_key,
@@ -1947,8 +1961,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
-                    pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
-                    pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                    pf_dense_ple(p, w.ple_key, p.ple_emb, C, p.ple_key, s);
+                    pf_dense_ple(p, w.ple_value, p.ple_emb, C, p.ple_val, s);
                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);

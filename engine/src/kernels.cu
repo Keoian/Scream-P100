@@ -2713,6 +2713,62 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
 }
 }  // namespace
 
+#if FNX_Q35
+namespace {
+template <int R, bool SPLIT>
+void q16_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, int T, cudaStream_t s) {
+    const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
+#define FNX_Q16(t) k_q8s<t, R, SPLIT, false, q8s_x(t, R), q8s_tc(t, R), true><<<grid, Q8S_THREADS, 0, s>>>(g, rows, cols, y, tq, td)
+    switch (T) {
+        case 1: FNX_Q16(1); break;
+        case 2: FNX_Q16(2); break;
+        case 3: FNX_Q16(3); break;
+        case 4: FNX_Q16(4); break;
+        case 5: FNX_Q16(5); break;
+        case 6: FNX_Q16(6); break;
+        case 7: FNX_Q16(7); break;
+        case 8: FNX_Q16(8); break;
+        case 9: FNX_Q16(9); break;
+        case 10: FNX_Q16(10); break;
+        case 11: FNX_Q16(11); break;
+        case 12: FNX_Q16(12); break;
+        case 13: FNX_Q16(13); break;
+        case 14: FNX_Q16(14); break;
+        default: throw std::runtime_error("q16_gemv: T out of range");
+    }
+#undef FNX_Q16
+}
+}  // namespace
+
+// The Q6_K output head from Up::q6k_split16's layout (q: int8 [rows][cols], the values less 32; d16: f32 [rows][cols / 16], d sc of
+// each sub-block): q8s_gemv's kernels with a scale per 16 columns (dense.cuh, S16), by q8s_run's choice for a matrix of 8192 rows
+// and more (two rows a warp, four from FNX_Q8S_R4_T rows of window on; a wide window in two launches)
+void q16_gemv(const int8_t* q, const float* d16, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st) {
+    if (cols % 32 || rows < 8192) throw std::runtime_error("q16_gemv: compiled for the output head (8192 rows and more, whole 32-column blocks)");
+    static_assert(FNX_Q8S_TWO_T > 8 && FNX_Q8S_TWO_T <= 15, "q16_gemv: the two launches are 8 rows and the rest (at most 8 more)");
+    if (T >= FNX_Q8S_TWO_T) {
+        q16_gemv(q, d16, rows, cols, y, out, out_stride, 8, st);
+        q16_gemv(q, d16, rows, cols, (const char*) y + (size_t) 8 * (cols / 32) * sizeof(block_q8_1), out + (size_t) 8 * out_stride, out_stride, T - 8, st);
+        return;
+    }
+    Q8Segs g{};
+    for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = q, g.d[s] = reinterpret_cast<const uint16_t*>(d16), g.out[s] = out, g.end[s] = rows, g.stride[s] = out_stride;
+    const block_q8_1* yq = (const block_q8_1*) y;
+    cudaStream_t s = (cudaStream_t) st;
+    int8_t* tq;
+    float* td;
+    twin_of(y, cols, tq, td);
+    if (T >= FNX_Q8S_R4_T) {
+        if (tq) q16_launch<4, true>(g, rows, cols, yq, tq, td, T, s);
+        else q16_launch<4, false>(g, rows, cols, yq, nullptr, nullptr, T, s);
+    } else {
+        if (tq) q16_launch<2, true>(g, rows, cols, yq, tq, td, T, s);
+        else q16_launch<2, false>(g, rows, cols, yq, nullptr, nullptr, T, s);
+    }
+    ck_launch("q16_gemv");
+}
+#endif
+
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st) {
     Q8Segs g{};
     for (int s = 0; s < Q8S_SEGS; ++s) g.q[s] = w.q, g.d[s] = w.d, g.out[s] = out, g.end[s] = rows, g.stride[s] = out_stride;

@@ -621,6 +621,29 @@ FNX_CPUX_SIMD void gu_chunk_kq(const Work& w, const Expert& e, int j0, int j1) {
         }
     }
 }
+// gate|up rows [j0, j1) in Q8_0 (Qwen4-35B-A3B's Q8_0 file): row_q8_0 on the N-wide rows, two rows of the window at a time
+FNX_CPUX_SIMD void gu_chunk_q8(const Work& w, const Expert& e, int j0, int j1) {
+    const size_t rb = row_bytes(T_Q8_0, w.N);
+    const float* x[16];
+    for (int k = 0; k < e.n; ++k) x[k] = w.x + (size_t) e.rows[k] * w.x_stride;
+    for (int j = j0; j < j1; ++j) {
+        const uint8_t* g = e.gu + (size_t) j * rb;
+        const uint8_t* u = e.gu + (size_t) (w.ffs + j) * rb;
+        float gv[2], uv[2];
+        int k = 0;
+        for (; k + 2 <= e.n; k += 2) {
+            row_q8_0<2>(g, w.N, x + k, gv);
+            row_q8_0<2>(u, w.N, x + k, uv);
+            e.h[(size_t) k * w.ffs + j] = silu(gv[0]) * uv[0];
+            e.h[(size_t) (k + 1) * w.ffs + j] = silu(gv[1]) * uv[1];
+        }
+        if (k < e.n) {
+            row_q8_0<1>(g, w.N, x + k, gv);
+            row_q8_0<1>(u, w.N, x + k, uv);
+            e.h[(size_t) k * w.ffs + j] = silu(gv[0]) * uv[0];
+        }
+    }
+}
 // down rows [i0, i1) of a 32-value-block type with a kernel: TY 20 IQ4_NL, 7 Q5_1, 8 Q8_0
 template <int TY>
 FNX_CPUX_SIMD void down_chunk_k(const Work& w, const Expert& e, int i0, int i1) {
@@ -1036,6 +1059,7 @@ void gu_chunk(const Work& w, const Expert& e, int j0, int j1) {
 #if FNX_CPUX_X86
     if (cpu_simd() && w.gu_type == T_Q4_K) return gu_chunk_kq<false>(w, e, j0, j1);
     if (cpu_simd() && w.gu_type == T_Q5_K) return gu_chunk_kq<true>(w, e, j0, j1);
+    if (cpu_simd() && w.gu_type == T_Q8_0) return gu_chunk_q8(w, e, j0, j1);
 #endif
     alignas(64) float g[MAXN], u[MAXN];
     const size_t rb = row_bytes(w.gu_type, w.N);

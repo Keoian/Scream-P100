@@ -98,6 +98,11 @@ static __global__ void k_q8s_f16(const int8_t* __restrict__ q, const uint16_t* _
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
         out[e] = __float2half(__half2float(__ushort_as_half(d[e / 32])) * (float) q[e]);
 }
+// bf16 weights as f16 (Qwen4-35B-A3B UD-Q4_K_XL's ple_key / ple_value): the same values where f16 holds them (down to 2^-24)
+[[maybe_unused]] static __global__ void k_bf16_f16(const uint16_t* __restrict__ w, size_t n, __half* __restrict__ out) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
+        out[e] = __float2half(__uint_as_float((unsigned) w[e] << 16));
+}
 static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* __restrict__ y) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __float2half(x[e]);
 }

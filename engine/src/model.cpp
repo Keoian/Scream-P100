@@ -4,6 +4,7 @@
 #include "rope_gguf.hpp"
 
 #include "store.hpp"
+#include "tensor_convert.hpp"
 #if FNX_HIP
 #include "hip/selftest_policy.hpp"
 #include "selftest.hpp"
@@ -263,7 +264,8 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
                 const uintptr_t a0 = ((uintptr_t) t.data + lo + PG - 1) / PG * PG, e0 = ((uintptr_t) t.data + lo + n) / PG * PG;
                 if (e0 <= a0) continue;
                 madvise((void*) a0, e0 - a0, MADV_DONTNEED);
-                if (fd >= 0 && at_offset) posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
+                if (fd >= 0 && at_offset && !env_flag("FNX_KEEP_PAGE_CACHE"))
+                    posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
             }
         });
     for (auto& x : th) x.join();
@@ -575,6 +577,76 @@ struct Up {
         w.s.d = put<uint16_t>(d.data(), d.size() * 2);
         return w;
     }
+#if FNX_Q35
+    // rows `rows` of a Q6_K matrix as int8 values and f32 scales (Qwen4-35B-A3B UD-Q4_K_XL's output head, for q16_gemv): a Q6_K
+    // value is d sc (q - 32), q of 6 bits, sc an int8 per sub-block of 16 (ggml's dequantize_row_q6_K); here q - 32 is the int8
+    // and d sc the scale of its 16 columns, so the products are the file's values (d sc is exact in f32: 11 bits by 7).
+    // FNX_HEAD_Q6K_RAW=1 keeps the raw blocks (mmvq) instead
+    DW q6k_split16(const Tensor& t, const std::vector<int>& rows) {
+        if (t.type != T_Q6_K || t.ne[0] % 256) throw std::runtime_error(t.name + ": q6k_split16 needs Q6_K rows of whole super-blocks");
+        const size_t n = (size_t) t.ne[0], rb = t.row_bytes(), nsb = n / 256;
+        DW w;
+        w.type = T_Q6_K;
+        w.n_in = (int) n;
+        w.n_out = (int) rows.size();
+        w.row_bytes = rb;
+        std::vector<int8_t> q(rows.size() * n);
+        std::vector<float> sc(rows.size() * (n / 16));
+        std::vector<std::thread> th;
+        const int nth = 16;
+        for (int ti = 0; ti < nth; ++ti)
+            th.emplace_back([&, ti] {
+                for (size_t i = (size_t) ti; i < rows.size(); i += nth) {
+                    const uint8_t* src = row_of(t, rows[i], rb);
+                    for (size_t b = 0; b < nsb; ++b) {
+                        const uint8_t* x = src + b * 210;   // ql[128], qh[64], scales[16], d
+                        uint16_t dh;
+                        std::memcpy(&dh, x + 208, 2);
+                        const float d = f16_to_f32(dh);
+                        for (int k = 0; k < 16; ++k) sc[i * (n / 16) + b * 16 + k] = d * (float) (int8_t) x[192 + k];
+                        int8_t* y = &q[i * n + b * 256];
+                        for (int hf = 0; hf < 2; ++hf) {
+                            const uint8_t* ql = x + 64 * hf;
+                            const uint8_t* qh = x + 128 + 32 * hf;
+                            for (int l = 0; l < 32; ++l) {
+                                y[128 * hf + l] = (int8_t) ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                                y[128 * hf + l + 32] = (int8_t) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                                y[128 * hf + l + 64] = (int8_t) ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                                y[128 * hf + l + 96] = (int8_t) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                            }
+                        }
+                    }
+                }
+            });
+        for (auto& x : th) x.join();
+        w.s.q = put<int8_t>(q.data(), q.size());
+        w.s.d = reinterpret_cast<uint16_t*>(put<float>(sc.data(), sc.size() * 4));
+        return w;
+    }
+#endif
+#if FNX_Q35
+    // rows `rows` of a matrix as Q8_0 in the split layout, whatever its type (the draft head from a Q6_K output.weight: the draft
+    // layer's kernels read Q8_0, and a draft is only a guess the model checks)
+    DW q8_rows_any(const Tensor& t, const std::vector<int>& rows) {
+        const size_t rb = t.row_bytes();
+        std::vector<uint8_t> raw(rows.size() * rb), conv_out;
+        for (size_t i = 0; i < rows.size(); ++i) std::memcpy(&raw[i * rb], row_of(t, rows[i], rb), rb);
+        Tensor v = t;
+        v.data = raw.data();
+        v.ne[1] = (int64_t) rows.size();
+        v.ne[2] = v.ne[3] = 1;
+        v.nbytes = raw.size();
+        v.shard = -1;
+        if (v.type != T_Q8_0) conv::convert(v, T_Q8_0, conv_out);
+        DW w;
+        w.type = T_Q8_0;
+        w.n_in = (int) t.ne[0];
+        w.n_out = (int) rows.size();
+        w.row_bytes = (size_t) t.ne[0] / 32 * 34;
+        w.s = q8split(v);
+        return w;
+    }
+#endif
     // bf16 values [n] as the split int8 layout (per 32 values: d = amax / 127, ggml's rounding)
     Q8S q8split_bf16(const uint16_t* v, size_t n) {
         std::vector<int8_t> q(n);
@@ -1106,6 +1178,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
+#if FNX_Q35
+    if (st.t(NL, "output.weight").type == T_Q6_K && !env_flag("FNX_HEAD_Q6K_RAW")) c.out = up.q6k_split16(st.t(NL, "output.weight"), range(c.v0, c.v1));
+    else
+#endif
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
@@ -1418,7 +1494,10 @@ void load_mtp_card_gguf(const Model& m, const CardW& c, const std::vector<int>& 
     mc.mix_down = up.q8split(T("nextn.hc_head_down.weight"));
     mc.mix_up = up.q8split(T("nextn.hc_head_up.weight"));
     std::vector<int> rows(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1);
-    mc.head = up.dense(up.rows(*m.g.find("output.weight"), rows));
+    {
+        const Tensor& ow = *m.g.find("output.weight");
+        mc.head = ow.type == T_Q8_0 ? up.dense(up.rows(ow, rows)) : up.q8_rows_any(ow, rows);   // a Q6_K head: its draft rows as Q8_0
+    }
     for (const DW* d : {&mc.head, &w.wq, &w.wk, &w.wv, &w.wo, &w.idx_qk, &w.sh_gu, &w.sh_down, &mc.fc_emb, &mc.fc_hid})
         if (!d->s.q) throw std::runtime_error("mtp: a projection of blk." + std::to_string(NL) + " is not Q8_0");
 }
@@ -1633,7 +1712,8 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     }
 #else
     ple_table = &g.t("per_layer_token_embd.weight");
-    if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+    if (tok_embd->type != T_Q8_0 && !(FNX_Q35 && tok_embd->type == T_IQ4_NL))
+        throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
     if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
         throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
     vocab = (int) tok_embd->ne[1];
@@ -1974,7 +2054,10 @@ void model_loaded(Model& m) {
             continue;
         }
         madvise((void*) m.g.shard_base(s), m.g.shard_size(s), MADV_DONTNEED);
-        const int fd = ::open(m.g.shard_path(s).c_str(), O_RDONLY);
+        // FNX_KEEP_PAGE_CACHE=1: the files' pages stay in the page cache (a box with RAM to spare whose model sits on a slow disk
+        // loads again in seconds; the kernel still takes them back when something needs the room)
+        static const bool keep_cache = env_flag("FNX_KEEP_PAGE_CACHE");
+        const int fd = keep_cache ? -1 : ::open(m.g.shard_path(s).c_str(), O_RDONLY);
         if (fd >= 0) {
             posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(fd);
