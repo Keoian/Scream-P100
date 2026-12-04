@@ -14,7 +14,11 @@ had and upstream does not:
 - **the CPU path for the 4-bit file** (`FNX_CPU_EXPERTS=1`): `cpu_experts.cpp` reads the Q6_K half blocks (`T_Q6_KH`) the
   cards hold (`ref_q6_kh`, `simd_q6_kh`: the Q6_K decoder's values, bit for bit), so an expert whose slot a long chat's K/V
   has taken is computed on the CPU instead of copied back;
-- **1M context** on both quants (`qwen4-setup.sh --1m`, below).
+- **1M context** on both quants (`qwen4-setup.sh --1m`, below);
+- **`FNX_CPU_TAKE1=1`**: the CPU hand-off's wait and scatter in one launch (`k_cpu_take`). With any expert in RAM every
+  layer of a window runs the hand-off, 33 us a layer even when its list is empty (1.3 ms of a 16.5 ms round on the 8-bit
+  file); this takes 0.15 ms of it, about 1 % a round, and changes no value (the yardstick on the CPU path is byte-identical
+  with and without it). Both templates set it.
 
 ## Set up
 
@@ -53,13 +57,14 @@ Upstream's `setup.sh DATA --model qwen4_35b` still works here (4-bit, no picture
 ## Measured
 
 One box: 2 x P100 at 150 W (one on PCIe x8), 2 x Xeon E5-2696 v3, driver 580.196. Megla's bench.py through the patched
-Strata v0.2.9 server, three rounds with a fresh load each (means), tok/s:
+Strata v0.2.9 server, three rounds with a fresh load each (means; the profiles as `qwen4-setup.sh` writes them, engine
+of this commit), tok/s:
 
 | | fresh | edit py / md | a 38,844-token read | writing after it | a picture's first answer, then writing |
 |---|---:|---:|---:|---:|---|
-| **4-bit**, this branch | **118.2** | **223 / 237** | **1,786** | **116.7** | 0.70 s, 111 |
+| **4-bit**, this branch | **118.4** | **224 / 238** | **1,798** | **117.1** | 0.73 s, 111 |
 | upstream's build and profile on this box (one run) | 120.3 | 223 / 240 | 1,685 | 114.9 | no pictures |
-| **8-bit**, this branch | **106.7** | **211 / 228** | **1,709** | **99.0** | 2.64 s, 58 |
+| **8-bit**, this branch | **106.4** | **214 / 229** | **1,719** | **101.7** | 2.61 s, 60 |
 | stock llama.cpp 72a780e, 4-bit (one run) | 43.4 | 44 / 44 | 504 | 38.0 | |
 
 A cold 200,065-token read on 4-bit: 1,678 tok/s, then 104.9 tok/s written (one run).
@@ -70,7 +75,7 @@ A cold read of 938,595 tokens with the `--1m` profiles, then 300 tokens, then a 
 |---|---:|---:|---|
 | 4-bit, 1M profile | 909 tok/s | 69.3 tok/s (60.8 without the CPU path) | 28 tokens read, 938,894 reused, 71.2 tok/s |
 | 8-bit, 1M profile | 1,284 tok/s | 69.8 tok/s | 28 read, 938,894 reused, 59.2 tok/s |
- Both configs pass a functional check
+ Both configs pass a functional check in every round
 through the server (an answer without thinking, a tool call, the answer after its result, a second turn of a chat, a
 "medium" effort request).
 

@@ -485,6 +485,32 @@ __global__ void __launch_bounds__(256) k_cpu_check_gh(CpuDev* d, const char* __r
     }
 }
 
+// k_cpu_wait and k_cpu_scatter's copy in one launch (FNX_CPU_TAKE1): every block's first thread waits for the host thread's flag as
+// k_cpu_wait does (an empty list: want 0, nothing to wait for or to copy), then the block copies its row of the staging buffer
+__global__ void __launch_bounds__(256) k_cpu_take(CpuDev* d, const char* stage, float* part) {   // no restrict: the rows land while it waits
+    const unsigned want = *(volatile unsigned*) &d->want;
+    if (want == 0) return;
+    if (threadIdx.x == 0) {
+        const long long t0 = clock64();
+        while ((int) (*(volatile unsigned*) &d->flag - want) < 0) {
+            if (*(volatile unsigned*) &d->err & 1u) break;   // another block gave up
+            if (clock64() - t0 > 4000000000LL) {   // ~3 s: the host thread is gone
+                atomicOr(&d->err, 1u);
+                break;
+            }
+        }
+        __threadfence();
+    }
+    __syncthreads();
+    if (*(volatile unsigned*) &d->err & 1u) return;
+    const int* hd = reinterpret_cast<const int*>(stage);
+    const int r = blockIdx.x, tid = threadIdx.x;
+    if (r >= *(volatile const int*) &hd[0] || (unsigned) *(volatile const int*) &hd[1] != want) return;
+    const float4* src = reinterpret_cast<const float4*>(stage + CPU_HDR) + (size_t) r * (N / 4);
+    float4* dst = reinterpret_cast<float4*>(part) + (size_t) *(volatile const int*) &hd[8 + r] * (N / 4);
+    for (int i = tid; i < N / 4; i += 256) dst[i] = src[i];
+}
+
 // a block a row of the staging buffer: into its pair's row of part (check: compared with it instead)
 __global__ void __launch_bounds__(256) k_cpu_scatter(const CpuDev* d, const char* __restrict__ stage, float* part, int check, CpuDev* dw) {
     if (d->want == 0 || (d->err & 1u)) return;
@@ -965,6 +991,19 @@ void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, 
 
 void p100_cpu_take(void* h, float* part, int T, bool check, void* st) {
     auto* c = (CpuCard*) h;
+    // FNX_CPU_TAKE1=1: the wait and the scatter in one launch (k_cpu_take). A layer whose list is empty still pays for the launches
+    // of its hand-off: on the Qwen4-35B-A3B Q8_0 file (7 GiB of experts in RAM) the hand-off was 1.3 ms of a 16.5 ms round at any
+    // number of rows, against 0.1 ms with every expert on the cards
+    static const bool one = [] {
+        const char* e = std::getenv("FNX_CPU_TAKE1");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (one && !check) {
+        k_cpu_take<<<(unsigned) (T * TOPK), 256, 0, (cudaStream_t) st>>>(c->d, c->stage_d, part);
+        const cudaError_t e1 = cudaGetLastError();
+        if (e1 != cudaSuccess) throw std::runtime_error(std::string("cpu take: ") + cudaGetErrorString(e1));
+        return;
+    }
     k_cpu_wait<<<1, 32, 0, (cudaStream_t) st>>>(c->d);
     k_cpu_scatter<<<(unsigned) (T * TOPK), 256, 0, (cudaStream_t) st>>>(c->d, c->stage_d, part, check ? 1 : 0, c->d);
     const cudaError_t e = cudaGetLastError();
