@@ -573,6 +573,67 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
         return d;
     };
+    // FNX_DFLASH2 (Qwen4-35B-A3B, src/dflash2.hpp): a DFlash 2 block drafts up to 7 tokens at once where an MTP chain would run (no
+    // lookup run). FNX_DFLASH2_MODE:
+    //   1 (the default) the block when
+    //     - the draft layer's own first draft has a share of at least FNX_DFLASH2_P1 (0.95) among its candidates: the text ahead is
+    //       one it can tell, and only there do a block's drafts stand (an ungated block: 3.7 of 7 after a share of 0.99, 0.7 under
+    //       0.5, w50);
+    //     - the request's recent blocks kept at least FNX_DFLASH2_KEEP (2) drafts on average (decayed 0.8 a block; the first two
+    //       blocks are free, and every FNX_DFLASH2_TRIAL-th (8th) such round tries one again): prose, where a block keeps one or
+    //       two, goes back to the chain;
+    //     - less than FNX_DFLASH2_COPY (0.5) of the request's recent tokens (decayed 0.9 a round) came from lookup runs: an edit's
+    //       copy goes on after a changed place, and the chain hands it back to the lookup at 4 ms a token where a block would
+    //       draft it itself at 6.
+    //     Otherwise the chain as before. The block's first draft is the surer of the two (FNX_DFLASH2_D1=0: the block's own);
+    //   2 the block always (the draft layer's first call kept); 3 the block in the draft layer's place (no call of it while the block
+    //     can run); 0 never.
+    // A block's draft j stands while the top share of its candidates is at least FNX_DFLASH2_QMIN (0.6) and the product of the
+    // shares so far at least FNX_DFLASH2_PMIN (0.55): the row's distribution decides, never the token drawn from it, so the output
+    // keeps the model's distribution. The settings are engine-q35/d2_policy.py's on a log of every position of 24 answers (w59): the rules
+    // replayed over the text with the measured costs of a window, a block and a draft-layer call.
+#if FNX_Q35
+    static const int d2_mode = (int) env_int("FNX_DFLASH2_MODE", 1);
+    static const int d2_k = std::max(1, std::min(7, (int) env_int("FNX_DFLASH2_K", 7)));
+    static const double d2_qmin = cost_env("FNX_DFLASH2_QMIN", 0.6), d2_pmin = cost_env("FNX_DFLASH2_PMIN", 0.55);
+    static const bool d2_stats = env_int("FNX_DFLASH2_STATS", 0) != 0;
+    static const double d2_p1 = cost_env("FNX_DFLASH2_P1", 0.95), d2_keep = cost_env("FNX_DFLASH2_KEEP", 2.0), d2_copy = cost_env("FNX_DFLASH2_COPY", 0.5);
+    static const int d2_trial = std::max(1, (int) env_int("FNX_DFLASH2_TRIAL", 8));
+    static const bool d2_first = env_int("FNX_DFLASH2_D1", 1) != 0;
+    // FNX_DFLASH2_TRACE=<file> (measuring; appends): per block round "nd acc verify_ms draft_ms mtp_ok mtp_p1 share.." with the drafts
+    // offered and stood, whether the draft layer's own first draft was the model's token (-1: it did not run) and its top share,
+    // and each offered draft's top share among its candidates
+    static std::FILE* const d2_tr = [] {
+        const char* f = std::getenv("FNX_DFLASH2_TRACE");
+        return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr;
+    }();
+#endif
+#if FNX_Q35
+    // FNX_DFLASH2_LOG=<file> (measuring; appends; slow: no draft is used, so every position is a round): per request "#P" and its
+    // prompt's tokens, then per position "pos anchor | m tok:share .. | a tok:share .. | b tok:share .." with the draft layer's
+    // chain of K drafts, the block's 7 drafts by its own walk, and its walk from the draft layer's first draft; a draft's share is
+    // its top share among its candidates. The next line's anchor is the token the model wrote. For fitting when which draft pays
+    // (engine-q35/d2_policy.py), on text that does not depend on the drafts
+    static std::FILE* const d2_log = [] {
+        const char* f = std::getenv("FNX_DFLASH2_LOG");
+        return f != nullptr && f[0] != '\0' ? std::fopen(f, "a") : nullptr;
+    }();
+    if (d2_log) {
+        std::fprintf(d2_log, "#P");
+        for (const int t : prompt_) std::fprintf(d2_log, " %d", t);
+        std::fprintf(d2_log, "\n");
+    }
+#endif
+    std::vector<double> d2_shares;   // this round's block drafts' shares
+    int mtp_d1 = -1;                 // the draft layer's first draft of this round (-1: it did not run)
+    double mtp_p1 = 0.0;
+    int round_arm = -1;   // this window's drafts: 0 an MTP chain, 1 a DFlash 2 block, 2 a lookup run, -1 none
+    long tot_n[3] = {0, 0, 0}, tot_tok[3] = {0, 0, 0}, tot_off[3] = {0, 0, 0};   // FNX_DFLASH2_STATS: rounds, tokens, drafts by source
+    double tot_ms[3] = {0.0, 0.0, 0.0};
+    long pos_tried[2][MAXT] = {}, pos_stood[2][MAXT] = {};   // per source and draft position: reached (every draft before it stood), stood
+    double keep_ema = 0.0;           // the drafts the request's recent blocks kept (decayed)
+    long keep_n = 0, sure_n = 0;     // its blocks so far; its rounds that could have had one
+    double lk_tok = 0.0, all_tok = 0.0;   // the request's recent tokens from lookup runs, and all of them (decayed)
     Finish fin = Finish::length;
     for (;;) {
         if (stop && stop->load()) {
@@ -713,6 +774,19 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
                 done = true;
             }
         }
+        lk_tok = lk_tok * 0.9 + (round_arm == 2 ? used : 0), all_tok = all_tok * 0.9 + used;
+        if (round_arm >= 0) {   // FNX_DFLASH2_STATS: the round's tokens and time by its drafts' source
+            ++tot_n[round_arm], tot_tok[round_arm] += used, tot_off[round_arm] += (long) drafts.size(), tot_ms[round_arm] += tr_vms + tr_dms;
+            for (int j = 0; round_arm < 2 && j < (int) drafts.size() && j < n && j < MAXT; ++j) ++pos_tried[round_arm][j], pos_stood[round_arm][j] += j < n - 1 ? 1 : 0;
+#if FNX_Q35
+            if (d2_tr && round_arm == 1) {
+                std::fprintf(d2_tr, "%d\t%d\t%.3f\t%.3f\t%d\t%.4f", (int) drafts.size(), n - 1, tr_vms, tr_dms, mtp_d1 < 0 ? -1 : (mtp_d1 == o[0] ? 1 : 0), mtp_p1);
+                for (const double v : d2_shares) std::fprintf(d2_tr, "\t%.4f", v);
+                std::fprintf(d2_tr, "\n");
+            }
+#endif
+        }
+        round_arm = -1;
         const auto tc = std::chrono::steady_clock::now();
         e_.commit(used);
         st.commit_ms += ms_since(tc);
@@ -727,7 +801,67 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
         Dist q1;
         tr_q.clear(), tr_p1.clear(), tr_raw.clear();
-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        int d1 = -1;
+        bool d2_have = false;   // FNX_DFLASH2_MODE 3: this round's block ran instead of the draft layer's call, d1 is its first draft
+        std::vector<std::pair<float, int>> d2_c0;
+#if FNX_Q35
+        if (d2_mode >= 3 && speculate && e_.d2_ready() && e_.d2_block(x)) {
+            st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+            chain_draft_ms += e_.last_draft_ms;
+            d2_c0 = e_.d2_row(0, x);
+            if (!d2_c0.empty()) {
+                d2_have = true;
+                d1 = d2_c0[0].second;
+                if (samp_drafts) {
+                    q1 = make_dist(d2_c0, s);
+                    d1 = draw(q1, unif(rng));
+                }
+            }
+        }
+#endif
+#if FNX_Q35
+        if (d2_log && speculate) {   // the two drafters' proposals for this position, none of them used
+            const auto share_of = [](const std::vector<std::pair<float, int>>& cand) {
+                double sum = 0.0;
+                for (const auto& c : cand) sum += std::exp((double) c.first - (double) cand[0].first);
+                return cand.empty() ? 0.0 : 1.0 / sum;
+            };
+            std::fprintf(d2_log, "%d %d | m", p + used, x);
+            int m1 = e_.draft(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, nullptr, true);
+            std::fprintf(d2_log, " %d:%.4f", m1, share_of(e_.last_draft_cands));
+            int prev = m1;
+            for (int j = 1; j < K_; ++j) {
+                prev = e_.draft(1, false, j == 1 ? used - 1 : 0, {prev}, p + used - 1 + j, nullptr, true);
+                std::fprintf(d2_log, " %d:%.4f", prev, share_of(e_.last_draft_cands));
+            }
+            if (e_.d2_ready() && e_.d2_block(x)) {
+                for (int v = 0; v < 2; ++v) {
+                    std::fprintf(d2_log, v ? " | b" : " | a");
+                    prev = x;
+                    for (int j = 0; j < 7; ++j) {
+                        const std::vector<std::pair<float, int>> cand = e_.d2_row(j, prev);
+                        if (cand.empty()) break;
+                        prev = v == 1 && j == 0 ? m1 : cand[0].second;
+                        std::fprintf(d2_log, " %d:%.4f", prev, share_of(cand));
+                    }
+                }
+            }
+            std::fprintf(d2_log, "\n");
+            drafts.clear(), qs.clear();
+            mtp_round = false;
+            continue;
+        }
+#endif
+        mtp_d1 = -1, mtp_p1 = 0.0;
+        if (!d2_have) {
+            d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+            mtp_d1 = d1;
+            if (!e_.last_draft_cands.empty()) {
+                double sum = 0.0;
+                for (const auto& c : e_.last_draft_cands) sum += std::exp((double) c.first - (double) e_.last_draft_cands[0].first);
+                mtp_p1 = 1.0 / sum;
+            }
+        }
         const double d1_p1 = dp_p1, d1_q = dp_q;
         mtp_round = false;
         if (!speculate) {
@@ -742,12 +876,64 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             // memo_patch.py: the window's row 0 is x = ctx.back(), the run's third token (position match + 2), its drafts the ones after
             if (match >= 0) e_.memo_src(match + LOOKUP_N - 1);
             qs[0] = std::move(q1);
+            round_arm = 2;
             continue;
         }
+#if FNX_Q35
+        if (d2_mode > 0 && (d2_have || e_.d2_ready())) {
+            bool use = d2_mode >= 2;
+            if (d2_mode == 1 && mtp_p1 >= d2_p1 && !(all_tok > 0.0 && lk_tok / all_tok >= d2_copy)) {
+                ++sure_n;
+                use = keep_n < 2 || keep_ema >= d2_keep || sure_n % d2_trial == 0;
+            }
+            const bool ran_here = use && !d2_have && e_.d2_block(x);
+            if (ran_here) {
+                st.draft_ms += e_.last_draft_ms, st.draft_gpu_ms += e_.last_draft_gpu_ms, ++st.draft_calls;
+                chain_draft_ms += e_.last_draft_ms;
+                d2_c0 = e_.d2_row(0, x);
+                d2_have = true;
+            }
+            if (use && d2_have) {
+                drafts.clear(), qs.clear(), d2_shares.clear();
+                int prev = x;
+                double prod = 1.0;
+                for (int j = 0; j < d2_k; ++j) {
+                    const std::vector<std::pair<float, int>> cand = j == 0 ? d2_c0 : e_.d2_row(j, prev);
+                    if (cand.empty()) break;
+                    double sum = 0.0;
+                    for (const auto& c : cand) sum += std::exp((double) c.first - (double) cand[0].first);
+                    double share = 1.0 / sum;
+                    int d = cand[0].second;
+                    Dist q;
+                    if (j == 0 && !ran_here) {   // mode 3: d1 is this row's, drawn above
+                        d = d1, q = q1;
+                    } else if (j == 0 && mtp_d1 >= 0 && d2_first && mtp_p1 >= share) {   // the draft layer's first draft is the surer one
+                        d = d1, q = q1, share = mtp_p1;
+                    } else if (samp_drafts) {
+                        q = make_dist(cand, s);
+                        d = draw(q, unif(rng));
+                    }
+                    prod *= share;
+                    if (share < d2_qmin || prod < d2_pmin) break;   // the row's distribution decides, never the token drawn from it
+                    drafts.push_back(d);
+                    qs.push_back(std::move(q));
+                    d2_shares.push_back(share);
+                    prev = d;
+                }
+                keep_ema = keep_n == 0 ? (double) drafts.size() : keep_ema * 0.8 + 0.2 * (double) drafts.size();
+                ++keep_n;
+                if (drafts.empty() && mtp_d1 >= 0) drafts = {d1}, qs.assign(1, q1), d2_shares = {mtp_p1};   // not even one: the draft layer's (drawn from q1)
+                round_arm = 1;
+                if (tr_file) tr_q.clear(), tr_p1.clear(), tr_raw.clear();
+                continue;
+            }
+        }
+#endif
         // the MTP chain: each draft from the draft layer's own row for the one before
         // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
         // chain cost prose ~0.9 ms a round)
         mtp_round = true;
+        round_arm = 0;
         if (iso_set != nullptr) {   // FNX_DRAFT_STOP_ISO: up to K drafts while the estimated survival holds
             stop_iso::Chain chain(iso_set);
             drafts.clear(), qs.clear();
@@ -782,6 +968,25 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         }
     }
     if (tr_file) std::fflush(tr_file);
+#if FNX_Q35
+    if (d2_tr) std::fprintf(d2_tr, "#\n"), std::fflush(d2_tr);   // a request's end
+    if (d2_log) std::fprintf(d2_log, "#E %d\n", x), std::fflush(d2_log);   // and its last token
+    if (d2_stats && tot_n[0] + tot_n[1] + tot_n[2] > 0) {
+        std::fprintf(stderr, "session: drafts by source:");
+        for (int a = 0; a < 3; ++a)
+            if (tot_n[a] > 0)
+                std::fprintf(stderr, " %s %ld rounds, %.2f tokens a round, %.2f of %.2f drafts stood, %.2f ms a round (%.1f tok/s);", a == 0 ? "mtp" : a == 1 ? "dflash2" : "lookup",
+                             tot_n[a], (double) tot_tok[a] / (double) tot_n[a], (double) (tot_tok[a] - tot_n[a]) / (double) tot_n[a],
+                             (double) tot_off[a] / (double) tot_n[a], tot_ms[a] / (double) tot_n[a], 1000.0 * (double) tot_tok[a] / tot_ms[a]);
+        for (int a = 0; a < 2; ++a) {
+            if (tot_n[a] == 0) continue;
+            std::fprintf(stderr, " %s by position:", a ? "dflash2" : "mtp");
+            for (int j = 0; j < MAXT && pos_tried[a][j] > 0; ++j) std::fprintf(stderr, " %ld/%ld", pos_stood[a][j], pos_tried[a][j]);
+            std::fprintf(stderr, ";");
+        }
+        std::fprintf(stderr, " %s\n", e_.d2_stats().c_str());
+    }
+#endif
     prompt_.clear();
     timing_ = nullptr;
     st.decode_ms = ms_since(t0);

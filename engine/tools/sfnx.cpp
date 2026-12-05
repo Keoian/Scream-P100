@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "../src/batch.hpp"
+#include "../src/dflash2.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
@@ -1139,6 +1140,9 @@ int main(int argc, char** argv) {
     // made in place and failed like the rest, so a card or link refused at load ends with its reason too
     std::optional<fnx::Model> m;
     std::optional<fnx::Mtp> mtp;
+#if FNX_Q35
+    std::optional<fnx::Dflash2> d2;   // FNX_DFLASH2=<gguf>: the DFlash 2 drafter beside the draft layer (src/dflash2.hpp)
+#endif
     std::optional<fnx::Engine> e;
     try {
         fnx::vram_step("zacetek");
@@ -1146,9 +1150,18 @@ int main(int argc, char** argv) {
         fnx::vram_step("model");
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         fnx::vram_step("plast ugibanja");
+#if FNX_Q35
+        if (const char* f = std::getenv("FNX_DFLASH2"); f != nullptr && f[0] != '\0') {
+            d2.emplace(*m, f);
+            fnx::vram_step("dflash2");
+        }
+#endif
         e.emplace(*m, a.max_ctx, a.batch);
         fnx::vram_step("pogon");
         e->mtp_attach(*mtp);
+#if FNX_Q35
+        if (d2) e->d2_attach(*d2);
+#endif
         fnx::vram_step("pripeta plast ugibanja");
         fnx::model_loaded(*m);
         fnx::vram_step("konec nalaganja");

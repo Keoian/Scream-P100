@@ -79,6 +79,8 @@ set(_sp_engine
 # the CPU expert path's decoders and pool (FNX_CPU_EXPERTS, src/p100_cpu.cuh): plain C++, the host compiler's (its AVX2 kernels are
 # target-attributed functions chosen at run time)
 list(APPEND _sp_engine ${_sp}/src/cpu_experts.cpp)
+# the DFlash 2 drafter of Qwen4-35B-A3B (FNX_DFLASH2, src/dflash2.hpp): empty for the other models
+list(APPEND _sp_engine ${_sp}/src/dflash2.cu)
 if(_fnx_hip)
   list(APPEND _sp_engine ${_sp}/src/selftest.cu)   # the kernel self-test of a card Strata has not run the split on (hip/selftest_policy.hpp)
 endif()

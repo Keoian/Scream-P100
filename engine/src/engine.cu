@@ -1999,8 +1999,14 @@ void Engine::enqueue(int T, bool dumps) {
                 cvec_apply(b.R, b.cvec + (size_t) (l - 1) * N, cvec_.s[(size_t) (l - 1)], cvec_.add, T, b.st);
                 apply = false;
             }
+#if FNX_Q35
+            if (d2_ && !dumps) d2_window_tap(l, c, b, apply, T, 0);   // (FNX_DFLASH2_TAP=0, an experiment: the residual streams' mean)
+#endif
             hc_read(b.R, apply ? b.bo_f : nullptr, b.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, b.mixed,
                     b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
+#if FNX_Q35
+            if (d2_ && !dumps) d2_window_tap(l, c, b, apply, T, 1);   // the DFlash 2 drafter's context: this layer's mixed input rows
+#endif
             if (!is_attn(l)) {
                 prof_mark(b, PK_QKVZ);
                 const int nv = w.nv(), ch = w.conv_ch();
@@ -2044,6 +2050,9 @@ void Engine::enqueue(int T, bool dumps) {
         dense(w.out, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
         prof_mark(b, PK_HEAD);
+#if FNX_Q35
+        if (d2_ && !dumps) d2_window_join(c, b);   // FNX_DFLASH2_SIDE: the drafter's rows of this window, beside the last layers
+#endif
     });
     prof_begin(0);
     dd("result_norm", -1, cb_[0]->mixed, N);
