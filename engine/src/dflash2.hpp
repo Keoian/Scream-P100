@@ -10,7 +10,8 @@
 //    hc_stream_mean) feeds it the mean of the four residual streams there instead: with that the drafter's first draft stood
 //    63 % of the time here against 71 %, and six answers took 1,055 rounds of 7 drafts against 823 (window w50);
 //  - a block: the last checked token and D2BLK - 1 mask tokens at positions P .. P + D2BLK - 1 (the model's embedding rows as they
-//    are), 5 layers, the output norm, the model's head (the draft vocabulary's rows, as the MTP layer's head) and its top D2K a row;
+//    are), 5 layers (their products on the engine's Q8_0 kernels, the input rows as q8_1), the output norm, the model's head (the
+//    draft vocabulary's rows, as the MTP layer's head) and its top D2K a row; one graph a card, about 3 ms;
 //  - the selector: score[c] = logit[c] + <A[prev] * gate, B[cand c]> over the top D2K, gate = selector_hidden . hidden; the host
 //    walks it (the best of each row, the one before it as prev) and stops under a floor of the best one's share.
 // The whole drafter is on every card (both compute the block, each its part of the head).
@@ -57,6 +58,7 @@ struct D2Card {
           *t1 = nullptr, *gub = nullptr, *h = nullptr, *part = nullptr, *hid = nullptr, *gout = nullptr, *tv1 = nullptr, *tv = nullptr;
     int *ti1 = nullptr, *ti = nullptr, *ctl = nullptr;   // ctl: {P, the oldest position the ring holds}
     void* hq = nullptr;                                  // the block's hidden rows as q8_1 (the head's input)
+    void* xq = nullptr;                                  // FNX_DFLASH2_Q8: a product's input rows as q8_1, [D2BLK][up to D2FF]
     float* logits = nullptr;                             // this card's part of the head over them, [D2BLK][its draft vocabulary]
     void *ev_b0 = nullptr, *ev_b1 = nullptr;             // the block's start and end on side_st
     float* gpart = nullptr;       // the products' column chunks before their sum

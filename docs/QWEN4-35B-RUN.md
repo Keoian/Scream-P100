@@ -75,9 +75,10 @@ writes them; the 4-bit rows with this commit's engine, six and three rounds, the
 | | fresh | edit py / md | a 38,844-token read | writing after it | a picture's first answer, then writing |
 |---|---:|---:|---:|---:|---|
 | **4-bit**, this branch | **120.4** | **226 / 240** | **1,815** | **119.2** | 0.72 s, 111 |
-| **4-bit with `--dflash2`** | **122.0** | 225 / 240 | 1,810 | 115.6 | 0.72 s, 111 |
+| **4-bit with `--dflash2`** | **123.1** | 225 / 240 | 1,808 | 115.7 | 0.72 s, 111 |
 | upstream's build and profile on this box (one run) | 120.3 | 223 / 240 | 1,685 | 114.9 | no pictures |
 | **8-bit**, this branch | **112.1** | **213 / 231** | **1,750** | **102.2** | 2.62 s, 60 |
+| **8-bit with `--dflash2`** (beside 111.5, 212 / 230, 1,746, 105.7 in the same rounds) | **114.3** | 213 / 230 | 1,728 | 100.8 | |
 | stock llama.cpp 72a780e, 4-bit (one run) | 43.4 | 44 / 44 | 504 | 38.0 | |
 
 A cold 200,065-token read on 4-bit: 1,678 tok/s, then 104.9 tok/s written (one run).
@@ -109,20 +110,21 @@ with thinking, summaries of a 9k- and a 16k-token document), tok/s:
 
 | | Python | Rust | prose | thinking, Python | 9k document | 16k document | average |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| the MTP layer alone | 136.8 | 128.6 | 111.6 | 131.2 | 122.5 | 128.6 | 126.5 |
-| **with `--dflash2`** | **157.0** | **144.6** | 110.6 | **153.5** | 121.8 | 130.5 | **136.4** |
+| 4-bit, the MTP layer alone | 136.8 | 128.6 | 111.6 | 131.2 | 122.5 | 128.6 | 126.5 |
+| **4-bit with `--dflash2`** | **159.0** | **148.1** | 110.9 | **155.6** | 123.2 | 130.8 | **137.9** |
+| 8-bit, the MTP layer alone | 124.6 | 119.2 | 100.6 | 118.9 | 112.5 | 120.0 | 116.0 |
+| **8-bit with `--dflash2`** | **144.0** | **143.7** | 101.7 | **135.4** | 113.3 | 117.1 | **125.9** |
 
-Code is written 12 to 17 % faster; prose, the edits and the reads stay where they were (the table above: fresh +1.4 %, a
-short answer after a 38k read -3 %). A 3,600-token answer and a second turn on it: 147.8 and 145.0 tok/s against 132.1 and
-127.4 (one run each, the same two texts).
+Code is written 14 to 21 % faster on both; prose, the edits and the reads stay where they were (the table above: fresh +2 %,
+reads -1 %, a short answer after a 38k read -3 to -5 %: there an answer's first blocks are tried and keep too little). A
+3,600-token answer and a second turn on it on 4-bit: 147.8 and 145.0 tok/s against 132.1 and 127.4 (one run each, the same
+two texts).
 
 - **It costs** 336 MiB of each card (the drafter whole on both: 282 MiB of Q8_0 matrices, rings of 2,560 positions,
   buffers). The setup script lowers the arena's reserve to 320 MiB, so the K/V pool still reaches 802,176 positions; its own
   pages before it borrows expert slots fall from 858 to 724 (139,008 positions). Not set up for `--1m` (not measured).
-- **8-bit** takes `FNX_DFLASH2` too, but the script does not offer it: one run each, the six questions 124.5 against 115.2
-  tok/s (Python 141.9 / 124.8, Rust 141.4 / 121.7, thinking 137.5 / 119.8, prose 98.6 / 100.8), fresh 112.2 / 110.9, the edits
-  level, and the short answer after a 38k read 98.4 against 108.3: the drafter's 336 MiB a card leave 224 more experts to
-  the CPU path (2,492 of 10,240 in RAM against 2,268), and a long context needs them.
+- **8-bit** makes the room from its experts in RAM (2,492 of 10,240 instead of 2,268); its windows are no slower for it.
+  A single pair of short 8-bit answers says little (8-bit's greedy answers differ from run to run): judge it by rounds.
 - **The feature matters.** The drafter reads the model at layers 20, 24, 28, 32, 36. llama.cpp (qwen4exp.cpp,
   `hc_stream_mean`) gives it the mean of the four residual streams there; with that its first draft stood 63 % of the time
   here and 7 drafts gave 2.8 tokens a round. With each layer's mixed input (what the hyper-connection read hands the layer's
@@ -137,14 +139,16 @@ short answer after a 38k read -3 %). A 3,600-token answer and a second turn on i
   candidates is at least 0.6 and the product of the shares at least 0.55.
 - **How the rules were chosen.** `FNX_DFLASH2_LOG=<file>` writes, for every position of an answer, the MTP chain and the
   block's drafts with their shares (none used: slow). `engine-q35/d2_policy.py` replays drafting rules over such a log with
-  the measured cost of a window, a block and an MTP call; with the engine's own chain planner modelled it gives the chain's
-  measured speeds within 1 % (the four short questions, bench.py's fresh prompts and edits), and it predicted the table's
-  row (154.7 / 144.6 / 109.5 / 154.8 before the FNX_FOLD_ALL gain) before it was measured.
+  the measured cost of a window, a block and an MTP call (`D2_COST` for another profile's); with the engine's own chain
+  planner modelled it gives the chain's measured speeds within 1 % on the four short questions and the edits, and it
+  predicted the block's on both quants before they were measured (8-bit: 142.7 / 141.5 / 99.0 / 139.6 said, 141.7 / 141.5 /
+  99.1 / 139.5 measured). 8-bit's own log gives the same settings.
 - **Checks.** `FNX_DFLASH2_DUMP=<dir>` dumps a block's inputs and every stage; `engine-q35/d2_ref.py` computes the block in
   numpy after llama.cpp's graphs: all 80 stages agree, the block's hidden rows to 1e-4 of the largest value.
   `FNX_DFLASH2_STATS=1` prints each answer's rounds by source (chain, block, lookup); `FNX_DFLASH2_PROF=1` a block's stages.
-- A block is 3.7 ms as one graph; run stage by stage (4.1 ms) the gate | up products take 1.1 ms, down 0.8, the attention
-  0.5, the head over the draft vocabulary 0.4.
+- A block is 3.0 ms as one graph. Its products run on the engine's own Q8_0 kernels with the input rows as q8_1
+  (`FNX_DFLASH2_Q8=0`: the drafter's float kernel, 3.7 ms; as many drafts stand either way). Run stage by stage (3.3 ms)
+  gate | up take 0.7 ms, down 0.6, the attention 0.5, the head over the draft vocabulary 0.4.
 
 ## Tried here without a gain (4 Dec, one run each unless said)
 

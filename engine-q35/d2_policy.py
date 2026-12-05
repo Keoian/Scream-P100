@@ -7,12 +7,16 @@ then on from where the window ended. Not a measurement of the engine: a way to c
 import sys
 from collections import defaultdict
 
+import os
+
 LOOKUP_N, LOOKUP_MIN, LK, K = 3, 3, 15, 4
-MTP_MS, BLK_MS = 0.9, 3.75
+# the costs in ms: a window of T rows is A + R * T up to T0 rows and R2 a row after; a draft-layer call; a block.
+# D2_COST="A,R,T0,R2,MTP,BLK" for another profile (the default: the 4-bit profile on 2 x P100 at 150 W)
+W_A, W_R, W_T0, W_R2, MTP_MS, BLK_MS = (float(v) for v in os.environ.get("D2_COST", "7.1,3.16,6.5,3.53,0.9,3.75").split(","))
 
 
 def window_ms(T):   # rows in the window (the anchor's and the drafts')
-    return 7.1 + 3.16 * T if T <= 6.5 else 27.64 + 3.53 * (T - 6.5)
+    return W_A + W_R * T if T <= W_T0 else W_A + W_R * W_T0 + W_R2 * (T - W_T0)
 
 
 def load(paths):

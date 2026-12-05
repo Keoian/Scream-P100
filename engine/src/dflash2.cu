@@ -578,6 +578,7 @@ Dflash2::Dflash2(const Model& m, const std::string& gguf) : g(gguf) {
         d.part = dnew<float>(d, (size_t) D2BLK * D2H * D2NP * (D2HD + 2));
         d.hid = dnew<float>(d, (size_t) D2BLK * N);
         d.hq = dmalloc(d, (size_t) D2BLK * q8_1_bytes(N), true);
+        d.xq = dmalloc(d, (size_t) D2BLK * q8_1_bytes(D2FF), true);
         d.gout = dnew<float>(d, (size_t) D2BLK * D2RANK);
         d.tv1 = dnew<float>(d, (size_t) D2BLK * D2TS * D2K);
         d.ti1 = dnew<int>(d, (size_t) D2BLK * D2TS * D2K);
@@ -748,15 +749,28 @@ void Engine::d2_enqueue(int c, void* stream, const std::function<void(const char
     const auto see = [&](const char* name, int il, const float* p, size_t n) {   // FNX_DFLASH2_DUMP: a stage's values (an eager pass)
         if (dbg) (*dbg)(name, il, p, n);
     };
+    // The block's products run on the engine's own Q8_0 kernels, the input rows as q8_1 (q8s_gemv: tuned for windows of rows on these
+    // cards; the drafter's float kernel is bound by its 8 multiply-adds a weight): the block is 2.96 ms instead of 3.69, and as
+    // many of its drafts stand (w65). FNX_DFLASH2_Q8=1: only the large ones (q | k | v, the output projection, gate | up, down),
+    // 0: every product by the float kernel
+    static const int q8 = (int) env_int("FNX_DFLASH2_Q8", 2);
+    const auto mm = [&](const D2Mat& m, const float* x, float* y, int ldy, bool big) {   // x: [R][m.cols]
+        if (q8 >= 2 || (q8 == 1 && big)) {
+            quantize_q8_1(x, d.xq, m.cols, R, st);
+            q8s_gemv(m.s, m.rows, m.cols, d.xq, y, ldy, R, st);
+        } else {
+            gemv(m, x, m.cols, y, ldy, R, d.gpart, st);
+        }
+    };
     k_d2_block_in<<<grid((size_t) R * N), 256, 0, st>>>(d.emb, d.x, R);
     for (int il = 0; il < D2L; ++il) {
         k_d2_rms<<<R, 256, 0, st>>>(d.x, d.anorm[il], d.xn, eps);
         see("xn", il, d.xn, (size_t) R * N);
-        gemv(d.aproj[il], d.xn, N, d.dyn, D2DYN, R, d.gpart, st);
+        mm(d.aproj[il], d.xn, d.dyn, D2DYN, false);
         see("dyn", il, d.dyn, (size_t) R * D2DYN);
         k_d2_conv<<<cg, 256, 0, st>>>(d.xn, d.dyn, d.abase[il], 0, d.c, 0);
         see("c", il, d.c, (size_t) R * N);
-        gemv(d.qkv[il], d.c, N, d.qkvb, D2QKV, R, d.gpart, st);
+        mm(d.qkv[il], d.c, d.qkvb, D2QKV, true);
         see("qkv", il, d.qkvb, (size_t) R * D2QKV);
         k_d2_headrope<<<dim3(D2H, R), D2HD, 0, st>>>(d.qkvb, D2QKV, d.qn[il], eps, d.ctl, base);
         see("qrope", il, d.qkvb, (size_t) R * D2QKV);
@@ -766,19 +780,19 @@ void Engine::d2_enqueue(int c, void* stream, const std::function<void(const char
                                                         (const __half*) d.vc + (size_t) il * D2RING * D2KVD, d.ctl, R, d.part);
         k_d2_comb<<<dim3(D2H, R), D2HD, 0, st>>>(d.part, d.ao);
         see("ao", il, d.ao, (size_t) R * D2Q);
-        gemv(d.wo[il], d.ao, D2Q, d.o, N, R, d.gpart, st);
+        mm(d.wo[il], d.ao, d.o, N, true);
         see("o", il, d.o, (size_t) R * N);
         k_d2_conv<<<cg, 256, 0, st>>>(d.o, d.dyn, d.abase[il], 1, d.x, 1);
         see("xa", il, d.x, (size_t) R * N);
         k_d2_rms<<<R, 256, 0, st>>>(d.x, d.fnorm[il], d.xn, eps);
-        gemv(d.mproj[il], d.xn, N, d.dyn, D2DYN, R, d.gpart, st);
+        mm(d.mproj[il], d.xn, d.dyn, D2DYN, false);
         k_d2_conv<<<cg, 256, 0, st>>>(d.xn, d.dyn, d.mbase[il], 0, d.c, 0);
         see("c2", il, d.c, (size_t) R * N);
-        gemv(d.gu[il], d.c, N, d.gub, 2 * D2FF, R, d.gpart, st);
+        mm(d.gu[il], d.c, d.gub, 2 * D2FF, true);
         see("gu", il, d.gub, (size_t) R * 2 * D2FF);
         k_d2_swiglu<<<grid((size_t) R * D2FF), 256, 0, st>>>(d.gub, d.h, R);
         see("h", il, d.h, (size_t) R * D2FF);
-        gemv(d.down[il], d.h, D2FF, d.o, N, R, d.gpart, st);
+        mm(d.down[il], d.h, d.o, N, true);
         see("o2", il, d.o, (size_t) R * N);
         k_d2_conv<<<cg, 256, 0, st>>>(d.o, d.dyn, d.mbase[il], 1, d.x, 1);
         see("x", il, d.x, (size_t) R * N);
