@@ -103,6 +103,14 @@ Against llama.cpp on the CPU over 4,995 positions (the same GGUF): top-1 91.75 %
 measure here: our earlier port moved from 0.055 to 0.065 between two and four lanes a gate/up row, the same values in
 another order.
 
+**The 4-bit profile converts three tables at load** (`FNX_Q35_CONVERT=1`, in its template since 5 Dec): the output head
+(Q6_K), the token embedding (IQ4_NL) and the n-gram projections (BF16) go to Q8_0, as Megla's main does, instead of being
+used as the file stores them (the engine's default here, and what the tables above were measured with). On this build with
+the drafter, three interleaved rounds: fresh 123.9 against 122.8 tok/s, the six questions 138.2 against 137.5, the answer
+after the 38k read 116.1 against 114.6, the edits 222.7 / 238.5 against 225.0 / 239.5, the read level. The yardstick with it
+is Megla's main's file byte for byte, and against llama.cpp neither way is the closer one by more than the yardstick moves
+on its own. The K/V pool reaches 812,544 positions instead of 802,176. The 8-bit profile is as before (not measured).
+
 ## The DFlash 2 drafter (`--dflash2`)
 
 `qwen4-setup.sh DATA --dflash2` fetches foobarbif's GGUF of RadixArk/Qwen4-35B-A3B-Dflash2 (0.43 GB) and sets

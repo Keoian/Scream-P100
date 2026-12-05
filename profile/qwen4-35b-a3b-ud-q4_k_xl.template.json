@@ -69,6 +69,7 @@
   "FNX_PREFETCH_MIN_T": "3",
   "FNX_PREFETCH_WANT": "2",
   "FNX_PROF": "0",
+  "FNX_Q35_CONVERT": "1",
   "FNX_QSA_SEL": "1",
   "FNX_QSA_STAGE": "1",
   "FNX_QSA_TILE": "1",
