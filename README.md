@@ -239,7 +239,7 @@ Every number, including deep contexts, conversation reads and pictures, is in th
 | ⚠️ **Fast UD-Q4_K_XL** | 96 GB | 512k | ⚠️ lossy | `setup.sh /data/flash-next-q4-fast --models /data/flash-next-q4/models --model q4_k_xl --fast` | none | The UD-Q4_K_XL file with the Coder mask, `FNX_ROUTE_PRIOR=1.0` and `FNX_ONEHOP=2`: 1.4x fresh writing, 2x code edits. **Answers are worded differently** from the exact profile; in our 87 code, edit and English tasks it did about as well (four loads: 0, 0, 2 and 0 failed tasks, the exact profile 1), but it may ignore instructions in other languages and is not repeatable at temperature 0. For code and English. [Details and warning](docs/GUIDE.md#fast-ud-q4_k_xl). |
 | ⚠️ **Fast UD-Q4_K_XL, 32 GB** | **32 GB** + the model on an SSD (uses up to 22.5 GiB) | 512k | ⚠️ lossy | `build.sh --32g`, then `setup.sh /data/flash-next-q4-32 --models /data/flash-next-q4/models --model q4_k_xl --fast --ram 32` | none | The fast profile on a 32 GB machine, with an engine of its own (`build-32g/`; the other profiles' engine is not touched): no expert pinned in RAM, the ones the cards do not hold come from the model files through a 17 GiB RAM tier. About as fast as with 96 GB when writing, reads 17 % slower; 45 of 45 functions, 16 of 16 English questions. Pins 19.6 GiB. 1.4x the Coder profile's fresh writing on 32 GB, 1.7-1.9x its code edits. [Details](docs/GUIDE.md#32-gb-of-ram). |
 
-| 🆕 [Unsloth **Qwen4-35B-A3B UD-Q4_K_XL**](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **64 GB** | 768k | no lossy switch; KL 0.001 against llama.cpp | `MODEL=q35 bash build.sh`, then `setup.sh /data/qwen4-35b --model qwen4_35b` | 36 GB | A different model (35B, 3B active, 256 experts) with Flash-Next's architecture, on an engine build of its own. Every expert fits on the cards: 121 tok/s writing, 230-241 on edits, ~1,600 reading at 125 W. No pictures yet. [Details](docs/QWEN4-35B.md). |
+| 🆕 [Unsloth **Qwen4-35B-A3B UD-Q4_K_XL**](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **64 GB** | 768k | no lossy switch; KL 0.001 against llama.cpp | `MODEL=q35 bash build.sh`, then `setup.sh /data/qwen4-35b --model qwen4_35b` | 36 GB | A different model (35B, 3B active, 256 experts) with Flash-Next's architecture, on an engine build of its own. Every expert fits on the cards: 121 tok/s writing, 230-241 on edits, ~1,600 reading at 125 W. Pictures, with the encoder on the CPU. [Details](docs/QWEN4-35B.md). |
 
 ³ 28.8 GB of it is the IQ3_S's second shard: point `--models` at the IQ3_S folder to share it.
 
@@ -404,7 +404,11 @@ Our scripts and docs refer to sections as *(README, "Section")*. Those sections 
   - New in the engine: Q6_K experts repacked into half blocks for Pascal's 48 KB of shared memory, the GGUF's merged
     tensors read as their parts, the draft layer from the GGUF, and P100 attention kernels for 8 query heads a KV head.
   - First tokens against llama.cpp: median KL 0.0013 on 16 prompts, the same first token in 16.
-  - No pictures yet. Measured on one machine only: [docs/QWEN4-35B.md](docs/QWEN4-35B.md).
+  - Measured on one machine only: [docs/QWEN4-35B.md](docs/QWEN4-35B.md).
+  - **Later the same day:** pictures, by danieldiaspt ([#26](https://github.com/Megla123/Scream-P100/pull/26)):
+    Unsloth's projector, with the encoder on the CPU. They tested UD-IQ4_XS on their two P100; on ours, with UD-Q4_K_XL at
+    768k, 12 of 12 picture requests came back right and text speeds did not change. A 1920 x 1080 picture takes 12 to 36 s,
+    by the processor. [Details](docs/QWEN4-35B.md#pictures).
 
 - **3 Dec 2026:** 🤝 **A community port to AMD: the split engine on two Radeon Instinct MI25.** bicktwister's
   [Scream-GFX900](https://github.com/bicktwister/Scream-GFX900) builds `strata-split-2` for gfx900 (Vega 10) through HIP.

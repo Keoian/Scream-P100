@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""serve_qwen4.py STRATA_DIR: Strata v0.2.9's server (serve/frontend.py, serve/server.py) taught Qwen4-35B-A3B's chat template.
+"""serve_qwen4.py STRATA_DIR: Strata v0.2.9 taught Qwen4-35B-A3B: its chat template in the server (serve/frontend.py,
+serve/server.py) and its pre-tokenizer in the picture encoder (tools/vision/gguf_meta.h).
 
-Everything is behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a config without it runs
-as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Three changes:
+The server's changes are behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a
+config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Four changes:
   - the reasoning-effort words: Qwen4's template takes off / low / high (its default) / xhigh. A client's "medium" reads as high,
     "high" as high, "max" as xhigh, "none" turns thinking off (the template's empty <think></think>).
   - transformers' {% generation %} / {% endgeneration %} tags (the assistant-token mask) are dropped before Jinja compiles the
     template: plain Jinja does not know them, and the rendered text is the same.
   - the config's "family" key picks that table.
+  - the picture encoder reads the model's pre-tokenizer "qwen4" as "qwen35" in its copy of the GGUF header: the pinned
+    llama.cpp does not know "qwen4" (a newer one reads it as "qwen35" too). The encoder uses the vocabulary only to mark
+    where the picture goes; the server tokenizes the text. strata-vision has to be built after this change.
 Idempotent: a file that has the change already is left alone. Run by setup.sh --model qwen4_35b.
 """
 import re
@@ -54,4 +58,9 @@ if not re.search(r"^import re$", s, re.M):
 sub(D / "server.py", """        svc.set_family(svc.model_arch if svc.model_arch == "deepseek41" else None)""",
     """        # "family": "qwen4" in the config (Qwen4-35B-A3B: its own effort words, docs/QWEN4-35B.md); otherwise as before
         svc.set_family(svc.model_arch if svc.model_arch == "deepseek41" else "qwen4" if cfg.get("family") == "qwen4" else None)""")
+sub(Path(sys.argv[1]) / "tools" / "vision" / "gguf_meta.h",
+    """            if (keep) gguf_set_val_str(out, key.c_str(), v.c_str());\n""",
+    """            // Qwen4-35B-A3B: a llama.cpp without the "qwen4" pre-tokenizer loads the vocabulary as "qwen35"\n"""
+    """            if (key == "tokenizer.ggml.pre" && v == "qwen4") v = "qwen35";\n"""
+    """            if (keep) gguf_set_val_str(out, key.c_str(), v.c_str());\n""")
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")

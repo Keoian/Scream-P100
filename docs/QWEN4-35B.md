@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B on two Tesla P100
 
 > ⚠️ **Measured on one machine only.** The model came out on 4 Dec 2026 and this port was written
-> the same day. Nobody else has run it yet, and reports are welcome.
+> the same day. One other machine has run it since, with UD-IQ4_XS and pictures ("Pictures" below); more reports are welcome.
 
 Alibaba's **Qwen4-35B-A3B** is a 35B MoE with about 3B active parameters, 256 experts, 8 of them a token, 40 layers and an
 MTP draft layer. It has a native context of 1,048,576 tokens. Its architecture is Flash-Next's (`qwen4exp`: hyper-connections,
@@ -90,8 +90,49 @@ bash run.sh /data/qwen4-35b                      # OpenAI-compatible API on http
   - teaches Strata's server Qwen4's chat template (`engine-q35/serve_qwen4.py`, below);
   - writes `profile.json` from `profile/qwen4-35b-q4_k_xl-768k.template.json`.
 - There is no MTP preparation: the draft layer is in the GGUF (`blk.40`, `--mtp nextn`).
+- It downloads the projector (`mmproj-F16.gguf`, 0.9 GB) and builds Strata's picture encoder, unless `--no-pictures`
+  (see "Pictures").
 - There is one profile so far, so `--ram`, `--coder`, `--fast`, `--cpu-experts`, `--pictures-gpu` and `--route-prior` are
-  refused. There are no pictures yet (see "Not done yet").
+  refused.
+
+### Pictures
+
+Unsloth's `mmproj-F16.gguf` (same pinned revision as the model) and Strata's `strata-vision`, on the CPU, up to 1,024
+tokens a picture. The engine needed no change. The encoder needed one: the pinned llama.cpp does not know the model's
+pre-tokenizer `qwen4`, so `engine-q35/serve_qwen4.py` makes the encoder load the vocabulary as `qwen35` (it only uses
+it to mark where the picture goes). A `profile.json` written before this has no pictures: delete it and run `setup.sh`
+again.
+
+Pictures are danieldiaspt's work ([#26](https://github.com/Megla123/Scream-P100/pull/26)). Their test, 4 Dec 2026, on
+2 x P100 with 30 GB of RAM and a Xeon E5-2690 v4, with **UD-IQ4_XS, not UD-Q4_K_XL**, at 256k (`FNX_ARENA=0`,
+`FNX_EXPERT_RAM_GIB=off`):
+
+- Correct: text transcription, a bar chart, shapes and colours, two pictures in one request, a follow-up question, a
+  picture before and after a long text (47k tokens in all), a tool call made from a screenshot.
+- Time to the whole short answer: about 3 s for a small picture, 12 s for a 1920 x 1080 one.
+- VRAM use is the same as without pictures.
+- One slip: in one answer it called a white background black; asked directly, it says white. llama.cpp (a newer
+  P100 build, same model and projector) did not add that sentence.
+- Not tested there: UD-Q4_K_XL and 768k with pictures (below), a full `setup.sh` run.
+
+Our test of the same day with **UD-Q4_K_XL at 768k**, the profile `setup.sh` writes (2 x P100 at 125 W a card, two Xeon
+Bronze 3106, 99 GiB of RAM):
+
+- `setup.sh` on a fresh data folder, first with `--no-pictures`, then again after deleting `profile.json`: the encoder
+  builds in about 6 minutes (`JOBS=12`), and `--check` then has nothing left to do. The projector was on the disk already,
+  so its download did not run.
+- 12 of 12 requests answered correctly: a receipt's number, date and total; shapes with their colours and text (the white
+  background came out white); a bar chart, also with thinking on; two pictures in one request; a follow-up question; a
+  1920 x 1080 screenshot and a tool call made from it; a dense 1600 x 900 infographic; a picture between the two halves of
+  a 60k-token prompt.
+- Time to the whole short answer: 9 to 11 s for a small picture (350 to 450 prompt tokens), about 36 s for 1920 x 1080 and
+  for 1600 x 900 (about 1,050 prompt tokens). Nearly all of it is the encoder on these slower processors. A question about
+  a picture the server has already encoded takes about a second.
+- Each card holds 15,901 MiB before and after the pictures. The encoder takes 1.3 GB of RAM.
+- Text speed with pictures in the profile, measured after those requests: 121.2 tok/s fresh, 230.0 / 241.8 on edits, 1,582
+  reading 36k tokens. The same build without pictures: 120.7, 230.1 / 240.3 and 1,592.
+
+Not tested on either machine: photographs, handwriting.
 
 ### Reasoning effort
 
@@ -149,7 +190,8 @@ Tried and dropped on 4 Dec:
 
 ## Not done yet
 
-- **Pictures.** Unsloth's projector (`mmproj-F16.gguf`) has not been tried with Strata's encoder.
+- **More on pictures.** No photographs or handwriting yet. The encoder on a card (`--pictures-gpu`) is still refused, and
+  on the CPU a 1920 x 1080 picture takes 12 to 36 s.
 - **Faster kernels.** In a decode window the expert and hyper-connection kernels run at 120-170 GB/s, well below the
   P100's bandwidth. They wait on latency, not on bytes. Writing at 130+ and reading at 2,000+ need work there.
 - **Other quantizations.** A larger one would put experts in RAM, as Flash-Next's do.

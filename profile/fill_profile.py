@@ -6,7 +6,8 @@
         --logs /var/tmp --out my-profile.json
 
 --models     the folder with the model's files (both IQ3_S shards, or the four UD-Q4_K_XL parts, or Edge0's four files in
-             edge0-145b/ beside the IQ3_S's second shard) and mmproj-Qwen3.8-Flash-Next-BF16.gguf
+             edge0-145b/ beside the IQ3_S's second shard) and mmproj-Qwen3.8-Flash-Next-BF16.gguf (qwen4_35b: Unsloth's
+             mmproj-F16.gguf)
 --model      iq3_s (default): ISTA-DASLab's IQ3_S, flash-next-iq3s-512k.template.json; q4_k_xl: Unsloth's UD-Q4_K_XL,
              flash-next-q4_k_xl-512k.template.json (README, "Unsloth's UD-Q4_K_XL"; its 256k one with
              --template profile/flash-next-q4_k_xl-256k.template.json); edge0: Edge0's Edge0-145B-NVFP4,
@@ -73,7 +74,7 @@ MODELS = {
     "edge0": ("flash-next-edge0-512k.template.json",
               ["model-skeleton.gguf", "experts.bin", "latent_dense_q8.bin", "labels.bin"]),
     # Qwen4-35B-A3B (docs/QWEN4-35B.md): its own engine build (MODEL=q35 bash build.sh, build-q35/), its draft layer inside the GGUF
-    # (--mtp nextn), no pictures yet
+    # (--mtp nextn), pictures through Unsloth's mmproj-F16.gguf
     "qwen4_35b": ("qwen4-35b-q4_k_xl-768k.template.json",
                   [f"Qwen4-35B-A3B-UD-Q4_K_XL-0000{i}-of-00002.gguf" for i in (1, 2)]),
 }
@@ -138,10 +139,10 @@ def main():
         sys.exit("--gpu: two different card numbers, e.g. 0,1")
     template, files = MODELS[a.model]
     if a.model == "qwen4_35b":
-        # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path, no pictures (docs/QWEN4-35B.md)
+        # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path, the picture encoder on the CPU
+        # (docs/QWEN4-35B.md)
         if low or a.ram != "96" or a.cpu_experts or a.coder or a.fast or a.pictures_gpu or float(a.route_prior) != 0:
             sys.exit("--model qwen4_35b: the default mode only (no --ram, --cpu-experts, --coder, --fast, --pictures-gpu, --route-prior)")
-        a.vision_exe = None
     if not a.exe:   # the low-RAM modes have an engine of their own (build.sh --32g); Qwen4-35B-A3B its own (MODEL=q35)
         a.exe = str(RELEASE / ("build-32g" if low else "build-q35" if a.model == "qwen4_35b" else "build") / "split" / "strata-split-2")
     values = {"{{RELEASE}}": str(RELEASE), "{{EXE}}": str(Path(a.exe).resolve()),
