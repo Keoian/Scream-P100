@@ -134,6 +134,11 @@ two texts).
   `hc_stream_mean`) gives it the mean of the four residual streams there; with that its first draft stood 63 % of the time
   here and 7 drafts gave 2.8 tokens a round. With each layer's mixed input (what the hyper-connection read hands the layer's
   mixer) it is 71 % and 3.65, on the Python question 4.83 against 3.07. `FNX_DFLASH2_TAP=0` is the mean, for the record.
+  Exactly: the token mixer's (attention-side) mixed input, not the FFN-side one: the output of the layer's first
+  hyper-connection read (each stream's RMS norm, the gates, the streams' mean), with no norm after it; layers counted
+  from 0 (the drafter's own config says 19, 23, 27, 31, 35, "the output of"; the GGUF adds one). SGLang, where the drafter
+  was trained and is served, captures the same rows (sgl-project/sglang#55182, `_prepare_attn_stage`), and llama.cpp's
+  open ggml-org/llama.cpp#33695 changes its capture to them (`attn_mix.cur`).
 - **When a block runs** (`engine/src/session.cpp`; every round still starts with the MTP layer's first draft, 0.9 ms):
   - the MTP layer's share for its first draft is at least 0.95 (`FNX_DFLASH2_P1`): only where the next tokens can be told
     do a block's drafts pay for its 3.75 ms and their rows (a window is about 7 ms + 3.2 ms a row here);
@@ -154,6 +159,9 @@ two texts).
 - A block is 3.0 ms as one graph. Its products run on the engine's own Q8_0 kernels with the input rows as q8_1
   (`FNX_DFLASH2_Q8=0`: the drafter's float kernel, 3.7 ms; as many drafts stand either way). Run stage by stage (3.3 ms)
   gate | up take 0.7 ms, down 0.6, the attention 0.5, the head over the draft vocabulary 0.4.
+- Half precision would not be faster: cuBLAS over f16 weights at 8 rows takes 0.153 ms for a layer's gate | up and 0.125 for
+  its down on a P100 (the Q8_0 kernel with its quantization: 0.144 and 0.116), the same for the small products, with twice
+  the memory. A drafter on one card would give 8-bit back 224 expert slots on that card, which cost it nothing that shows.
 
 ## Tried here without a gain (4 Dec, one run each unless said)
 

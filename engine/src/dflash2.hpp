@@ -8,7 +8,8 @@
 //  - context: the mixed input of the model's layers 20, 24, 28, 32, 36 (what each layer's hyper-connection read hands its mixer),
 //    5 x N through fc and a norm, then every layer's k and v projections into a ring of D2RING positions. llama.cpp (qwen4exp.cpp,
 //    hc_stream_mean) feeds it the mean of the four residual streams there instead: with that the drafter's first draft stood
-//    63 % of the time here against 71 %, and six answers took 1,055 rounds of 7 drafts against 823 (window w50);
+//    63 % of the time here against 71 %, and six answers took 1,055 rounds of 7 drafts against 823 (window w50). SGLang, where the
+//    drafter is served, captures the rows read here (sgl-project/sglang#55182), and ggml-org/llama.cpp#33695 changes llama.cpp to them;
 //  - a block: the last checked token and D2BLK - 1 mask tokens at positions P .. P + D2BLK - 1 (the model's embedding rows as they
 //    are), 5 layers (their products on the engine's Q8_0 kernels, the input rows as q8_1), the output norm, the model's head (the
 //    draft vocabulary's rows, as the MTP layer's head) and its top D2K a row; one graph a card, about 3 ms;
