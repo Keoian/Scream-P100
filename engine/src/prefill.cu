@@ -13,6 +13,7 @@
 #include "engine_impl.hpp"
 #include "env.hpp"
 #include "pf_ring_plan.hpp"
+#include "dflash2.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
 #endif
@@ -1429,6 +1430,9 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     }
     pf_tails(true);
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+#if FNX_Q35
+    if (d2_) d2_pf_begin((int) tokens.size());
+#endif
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1501,7 +1505,91 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         }
         ch = std::move(next);
     }
+#if FNX_Q35
+    if (d2_) d2_pf_finish();
+#endif
 }
+
+#if FNX_Q35
+// The DFlash 2 drafter over a prompt (dflash2.hpp): the rings keep the read's last D2WIN positions. After the hc read of each of its
+// layers a card sums fc's block of the layer's mixed input for the rows it read there (every row, or its half of a chunk in a pass
+// that splits the hc reads); after the read the halves cross through the host, and every card makes the rows' k | v.
+void Engine::d2_pf_begin(int n_tokens) {
+    Dflash2& d2 = *d2_;
+    const int end = pos_ + n_tokens;
+    d2.pf_from = std::max(pos_, end - D2WIN), d2.pf_to = end;
+    for (auto& h : d2.pf_have) h.clear();
+}
+void Engine::d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, int nrows, void* st) {
+    Dflash2& d2 = *d2_;
+    const int k = d2.tap_of[l];
+    if (k < 0 || d2.pf_from < 0) return;
+    const int a = std::max(pos_first, d2.pf_from), n = std::min(pos_first + nrows, d2.pf_to) - a;
+    if (n <= 0) return;
+    const D2Card& d = d2.cards[(size_t) c];
+    const Q8S& w = d.fck[k].s;
+    cudaStream_t s = (cudaStream_t) st;
+    // the rows as f16 in the drafter's own buffer (xh holds the layer's); wh is free between the hc read and the layer's first product
+    k_f32_f16<<<grid_for((size_t) n * N), 256, 0, s>>>(mixed + (size_t) (a - pos_first) * N, (size_t) n * N, reinterpret_cast<__half*>(d.ph16));
+    const int slice = (int) std::min<size_t>(N, PF_WH / N / 128 * 128);
+    for (int r0 = 0; r0 < N; r0 += slice) {
+        const int nr = std::min(slice, N - r0);
+        k_q8s_f16<<<grid_for((size_t) nr * N), 256, 0, s>>>(w.q + (size_t) r0 * N, w.d + (size_t) r0 * N / 32, (size_t) nr * N, p.wh);
+        // summed in f32 (the prompt path's own products sum in f16 with FNX_PF_F16ACC: over 2048 terms that left these rows a cosine
+        // of 0.98 to the ones a window makes, w51)
+        const float one = 1.0f, zero = 0.0f;
+        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n, N, &one, p.wh, CUDA_R_16F, N, reinterpret_cast<const __half*>(d.ph16), CUDA_R_16F, N, &zero,
+                         d.ptmp + r0, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dflash2: gemm");
+    }
+    d2_acc(d.pcx + (size_t) (a - d2.pf_from) * N, d.ptmp, (size_t) n * N, k > 0, s);
+    if (k == 0) d2.pf_have[c].push_back({a - d2.pf_from, a - d2.pf_from + n});
+}
+void Engine::d2_pf_finish() {
+    Dflash2& d2 = *d2_;
+    const int from = d2.pf_from, n = d2.pf_to - d2.pf_from;
+    d2.pf_from = -1;
+    if (from < 0 || n <= 0) return;
+    for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt sync");
+    // what a card did not sum itself comes from the other one
+    static_assert(NCARD == 2, "d2_pf_finish: two cards");
+    bool whole = true;
+    for (int c = 0; c < NCARD && whole; ++c) {
+        std::vector<char> have((size_t) n, 0), oth((size_t) n, 0);
+        for (const auto& r : d2.pf_have[c]) std::fill(have.begin() + r.first, have.begin() + r.second, 1);
+        for (const auto& r : d2.pf_have[1 - c]) std::fill(oth.begin() + r.first, oth.begin() + r.second, 1);
+        for (int i = 0; i < n && whole;) {
+            if (have[(size_t) i]) { ++i; continue; }
+            int e = i;
+            while (e < n && !have[(size_t) e] && oth[(size_t) e]) ++e;
+            if (e == i) { whole = false; break; }
+            ckc(cudaSetDevice(cb_[1 - c]->dev), "set");
+            ckc(cudaMemcpy(d2.h_pcx, d2.cards[(size_t) (1 - c)].pcx + (size_t) i * N, (size_t) (e - i) * N * 4, cudaMemcpyDeviceToHost), "dflash2: rows out");
+            ckc(cudaSetDevice(cb_[c]->dev), "set");
+            ckc(cudaMemcpy(d2.cards[(size_t) c].pcx + (size_t) i * N, d2.h_pcx, (size_t) (e - i) * N * 4, cudaMemcpyHostToDevice), "dflash2: rows in");
+            i = e;
+        }
+    }
+    if (!whole) {   // a path that did not pass every row by a tap: the drafter starts without this prompt
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "dflash2: a prompt pass left rows without their layer inputs: its context starts after the prompt\n"), said = true;
+        d2_invalidate();
+        return;
+    }
+    const int ng = (n + MAXT - 1) / MAXT;
+    for (int g = 0; g < ng; ++g) d2.h_pos[g] = from + g * MAXT;
+    for (int c = 0; c < NCARD; ++c) {
+        const D2Card& d = d2.cards[(size_t) c];
+        CardBuf& b = *cb_[c];
+        ckc(cudaSetDevice(b.dev), "set");
+        ckc(cudaMemcpyAsync(d.ppos, d2.h_pos, (size_t) ng * sizeof(int), cudaMemcpyHostToDevice, b.st), "dflash2: positions");
+        for (int g = 0; g < ng; ++g) d2_ingest(d2, d, d.pcx + (size_t) g * MAXT * N, std::min(MAXT, n - g * MAXT), d.ppos + g, b.st);
+    }
+    for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: prompt rows");
+    if (d2.lane != cur_) d2.lane = cur_, d2.lo = d2.hi = from;
+    d2.note_write(from, from + n, from + n);
+    d2.win_pos = -1;
+}
+#endif
 
 void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, const std::function<void()>& between) {
     const auto t_pass = std::chrono::steady_clock::now();
@@ -1739,9 +1827,16 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hcd[j], 0), "gather after the hc read");
                         pf_gather(p, c, mx, N, C, p.ag_st);
                         ckc(cudaEventRecord(p.ev_agd[j], p.ag_st), "gather done");
+#if FNX_Q35
+                        if (d2_ && nr > 0)   // the DFlash 2 drafter's context: this layer's mixed input, the rows this card read
+                            d2_pf_tap(c, p, l, mx + (size_t) r0 * N, pos0[(size_t) j] + r0, nr, s);
+#endif
                     } else {
                         pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, mx,
                                    p.inj_a, C, s);
+#if FNX_Q35
+                        if (d2_) d2_pf_tap(c, p, l, mx, pos0[(size_t) j], C, s);
+#endif
                     }
                 });
             };
@@ -1977,6 +2072,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 }
                 pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
                            p.inj_a, C, s);
+#if FNX_Q35
+                if (d2_) d2_pf_tap(c, p, l, p.mixed, pos0[(size_t) j], C, s);   // the DFlash 2 drafter's context: this layer's mixed input
+#endif
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
                     pf_prof_mark(b, PF_QKVZ);

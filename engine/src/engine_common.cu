@@ -680,6 +680,10 @@ void Engine::load_state(const SeqState& s) {
     if (!s.kv && (history_.size() < s.tokens.size() || !std::equal(s.tokens.begin(), s.tokens.end(), history_.begin())))
         throw std::runtime_error("load_state: a checkpoint of another sequence (the engine does not hold its K/V)");
     const int pos = (int) s.tokens.size();
+#if FNX_Q35
+    if (d2_)   // the drafter's context: kept up to pos when the state is an earlier point of what the lane holds
+        d2_rewind(history_.size() >= s.tokens.size() && std::equal(s.tokens.begin(), s.tokens.end(), history_.begin()) ? pos : -1);
+#endif
     if (s.kv) ensure_pages(pos);
     const unsigned half = (tag_ + 1u) & 1u;
     std::vector<std::vector<std::pair<char*, size_t>>> pieces(NCARD);
@@ -708,6 +712,9 @@ void Engine::load_state(const SeqState& s) {
 
 void Engine::reset() {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("reset: a window is not committed");
+#if FNX_Q35
+    if (d2_) d2_invalidate();
+#endif
     for (int c = 0; c < NCARD; ++c) {
         CardBuf& b = *cb_[c];
         const CardW& w = m_.cards[c];
@@ -730,6 +737,9 @@ void Engine::commit(int n) {
     const int T = (int) pending_.size();
     if (T == 0) throw std::runtime_error("commit: no window to commit");
     if (n < 1 || n > T) throw std::runtime_error("commit: keep 1..T rows");
+#if FNX_Q35
+    if (d2_) d2_note_commit(n);
+#endif
     if (n < T) {
         // the window read history parity tag & 1 and wrote the other: that one becomes the kept count's history. The
         // kept row's states and histories in one copy_many per card (Flash-Next's as cudaMemcpyAsync calls: 73 a card,
@@ -961,6 +971,9 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     arena_churn();
     vram_churn();
     ensure_pages(pos_ + T);
+#if FNX_Q35
+    if (d2_) d2_note_window(pos_, T);
+#endif
     const auto t0 = std::chrono::steady_clock::now();
     if (!h_.R0) {
         h_.R0 = halloc<float>((size_t) MAXT * ROW_W);

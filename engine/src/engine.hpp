@@ -25,6 +25,7 @@ struct Refused : std::runtime_error {
 };
 
 struct CardBuf;
+struct Dflash2;   // dflash2.hpp (Qwen4-35B-A3B)
 struct CardPool;
 
 // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
@@ -120,6 +121,18 @@ public:
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
+#if FNX_Q35
+    // the DFlash 2 drafter (dflash2.hpp) beside the draft layer: make the Dflash2 before this Engine (as the Mtp: the arena is sized
+    // from the VRAM left), attach it after mtp_attach and before any window. Every single-lane window's rows then go into its context
+    void d2_attach(Dflash2& d2);
+    bool d2_ready() const;   // its context reaches the current lane's next position: d2_block() can run
+    // the block for `anchor`, the token the next window starts with (false: nothing ran); then draft e's candidates (e = 0 .. 6) given
+    // the token before it, as (score, token), the best first: their softmax is the drafter's distribution over them. A draft is
+    // checked by the model as any other. last_draft_ms / last_draft_gpu_ms as draft()
+    bool d2_block(int anchor);
+    std::vector<std::pair<float, int>> d2_row(int e, int prev) const;
+    std::string d2_stats() const;
+#endif
     // lanes: sequences held on the engine at once. Lane 0 exists from the start; add_lane() makes another, its
     // recurrent states, histories and rings taken from the K/V pool (~26 pages, ~5k positions of capacity). Every
     // single-sequence call (window, verify, commit, prefill, draft, the states, reset, pos, history) acts on the
@@ -382,6 +395,21 @@ private:
     void mtp_enqueue(int T);
     void mtp_enqueue_lanes(const std::vector<DraftReq>& reqs, int T);
     const Mtp* mtp_ = nullptr;
+#if FNX_Q35
+    Dflash2* d2_ = nullptr;
+    void d2_window_tap(int l, int c, CardBuf& b, bool apply, int T, int phase);
+    void d2_window_join(int c, CardBuf& b);
+    void d2_note_window(int pos0, int T);
+    void d2_note_commit(int n);
+    void d2_invalidate();
+    void d2_rewind(int pos);   // the lane goes back to its first pos rows (-1: to another sequence)
+    void d2_enqueue(int c, void* st, const std::function<void(const char*, int, const float*, size_t)>* dbg = nullptr);
+    bool d2_block_start(int anchor);   // d2_block()'s two halves: queued on the cards' drafter streams, then fetched
+    bool d2_block_wait();
+    void d2_pf_begin(int n_tokens);
+    void d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, int nrows, void* st);
+    void d2_pf_finish();
+#endif
     std::vector<Pf*> pf_;
     // FNX_PF_RCCL (AMD, hip/rccl.h): the prompt's chunk sums through RCCL, loaded at run time; rccl_ holds the library and the communicators (null: the host exchange)
     std::shared_ptr<void> rccl_;
