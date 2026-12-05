@@ -61,8 +61,10 @@ void* p100_cpu_start(int dev, int rank, int share, const char* const* host_gu, c
 void p100_cpu_stop(void* h);
 void p100_cpu_publish(void* h, Job* gu, Job* dn, const int* njobs, int layer, const int* list, const int* topi, int T, const uint16_t* xh, bool mark, void* st);
 void* p100_cpu_dev(void* h);   // for RouteTail::cpu_dev: the router's last block numbers the list and marks its jobs
+void* p100_cpu_box(void* h);   // for RouteTail::cpu_box (FNX_CPU_POST_RR)
 void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, const uint16_t* xh, void* st);
 void p100_cpu_take(void* h, float* part, int T, bool check, void* st);
+void p100_cpu_down_take(void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st);
 void p100_cpu_report(void* h, bool check);
 // FNX_CPU_EXACT=1: the CPU does the card's arithmetic (cpu_experts.hpp) and the card the SwiGLU between gate|up and down: on `st`, after
 // the list's post (or a fork after its publish), wait for the CPU's gate|up rows and send their SwiGLU back. Nothing without the switch

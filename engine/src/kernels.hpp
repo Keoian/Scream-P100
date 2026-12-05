@@ -295,6 +295,7 @@ struct RouteTail {
     const unsigned* keep = nullptr;   // FNX_EXPERT_MASK (maska_patch.py): the layer's kept experts, a bit each (null: every one)
     int cpu = 0;                      // FNX_CPU_EXPERTS (p100_cpu.cuh): the plan lists the layer's misses and gives them no slot
     void* cpu_dev = nullptr;          // and the router's last block numbers the list for the wait (CpuDev's seq and want) and marks its jobs
+    void* cpu_box = nullptr;          // FNX_CPU_POST_RR: and posts the list, the picks and the rows into the CPU's mailbox itself (no k_cpu_post)
     // cpu 2 (FNX_CPU_SHARE below 100): cpu_share per cent of the misses (to the nearest whole expert; those with the fewest rows) listed in cpu_list
     // for the CPU; the others take slots as without the CPU path (list, and box: the copy engine's mailbox)
     int* cpu_list = nullptr;

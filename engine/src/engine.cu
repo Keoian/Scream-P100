@@ -1811,6 +1811,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     // overlap path, and ran p100_f32_f16 as a launch of its own every layer; the router's blocks write the same halves)
     static const bool fold_all = env_int("FNX_FOLD_ALL", 0) != 0;
     if ((over || (fold_all && b.xh16 && !sh_in)) && (fold & 2) && !lat) rt.xh = b.xh16;
+    // FNX_CPU_POST_RR=1: the router's last block posts the CPU's list itself (moe.cuh); not with FNX_CPU_SHARE or FNX_CPU_EXACT
+    static const bool cpu_rr_env = env_int("FNX_CPU_POST_RR", 0) != 0;
+    const bool cpu_rr = cpu_rr_env && cpu && !cpu_sp && rt.xh != nullptr && !p100_cpu_exact_on(b.cpux);
+    if (cpu_rr) rt.cpu_box = p100_cpu_box(b.cpux);
     prof_mark(b, PK_ROUTER);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
@@ -1833,7 +1837,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
         prof_mark(b, PK_CACHE);
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (live && cpu) {   // the rows, the list and the picks to the card's host thread, on the third stream (the router's last block
+        if (live && cpu && cpu_rr) {   // FNX_CPU_POST_RR: the router's last block posted them
+        } else if (live && cpu) {   // the rows, the list and the picks to the card's host thread, on the third stream (the router's last block
             // numbered the list and marked its jobs): the card's own experts start at once
             if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
             ck(cudaEventRecord(b.fork2, b.st), "fork2");
@@ -1876,10 +1881,15 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
         if (pf_wait && split) p100_dma_wait2(b.dma, b.st);
-        p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
+        // FNX_CPU_TAKE1=3: the CPU's rows in the down rows' launch (no launch of its own for the take; with FNX_CPU_POST_RR)
+        static const bool take_down = env_int("FNX_CPU_TAKE1", 0) == 3;
+        const bool tk = take_down && cpu && !cpu_sp && cpu_rr && !lat;
+        if (tk) p100_cpu_down_take(b.cpux, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
+        else p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
         prof_mark(b, PK_CACHE);
-        if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
-            ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
+        if (tk) {
+        } else if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
+            if (!cpu_rr) ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
             p100_cpu_take(b.cpux, b.part, T, false, b.st);
         } else {
         if (split2) {
