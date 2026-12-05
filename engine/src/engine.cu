@@ -1821,7 +1821,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (cpu_sp) rt.cpu_list = b.cpu_list, rt.cpu_share = cpu_share_t;
     if (cpu_sp || (!cpu && over && dma && (fold & 1)))
         rt.box = p100_dma_box(b.dma), rt.dev = p100_dma_dev(b.dma), rt.gu_bytes = L.gu_e_stride, rt.dn_bytes = L.down_e_stride;
-    if (over && (fold & 2) && !lat) rt.xh = b.xh16;
+    // FNX_FOLD_ALL=1: FNX_FOLD 2 also when no expert is missing (every expert on the cards: the window does not take the
+    // overlap path, and ran p100_f32_f16 as a launch of its own every layer; the router's blocks write the same halves)
+    static const bool fold_all = env_int("FNX_FOLD_ALL", 0) != 0;
+    if ((over || (fold_all && b.xh16 && !sh_in)) && (fold & 2) && !lat) rt.xh = b.xh16;
     // FNX_CPU_POST_RR=1: the router's last block posts the CPU's list itself (moe.cuh); not with FNX_CPU_SHARE or FNX_CPU_EXACT
     static const bool cpu_rr_env = env_int("FNX_CPU_POST_RR", 0) != 0;
     const bool cpu_rr = cpu_rr_env && cpu && !cpu_sp && rt.xh != nullptr && !p100_cpu_exact_on(b.cpux);
@@ -1930,7 +1933,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     } else if (sh_in) moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st, &L.sh_down.s, ffs, b.sh_gu, b.part + (size_t) P * N);
     else if (b.xh16) {
         if (lat) lat_in();
-        else p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
+        else if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
         p100_moe_rows(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, T, gx, b.gu, b.st);
     } else moe_gate_up(L.gu_e, L.gu_e_stride, b.jobs_gu, b.njobs, P, b.xq, b.gu, b.st);
     if (!over) prof_mark(b, PK_DOWN);
