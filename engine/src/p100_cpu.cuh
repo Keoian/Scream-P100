@@ -16,15 +16,7 @@ namespace {
 
 constexpr size_t CPU_HDR = 4096;   // the staging buffer's head: n_rows, seq, then each row's place in `part` (its pair, t * TOPK + k)
 static_assert(N % 16 == 0 && (8 + DMA_MAX) * sizeof(int) <= CPU_HDR, "p100_cpu.cuh: a row in 16-byte units, the head's rows in its 4096 bytes");
-struct CpuBox {   // mapped host memory: the card writes the list, the picks and the rows, then seq
-    volatile unsigned seq;
-    int n, T, layer;
-    unsigned sum;                // the sum of every 32-bit word of the list, the picks and the rows: the host thread checks it
-    unsigned pad[3];             // the rows stay on a 16-byte boundary (the kernels copy them 16 bytes a step)
-    int list[DMA_MAX];           // the listed experts (layer * NEXP + expert)
-    int topi[MAXT * TOPK];       // the window's picks, pair t * TOPK + k
-    uint16_t x[MAXT * N];        // the window's FFN input rows, f16
-};
+// CpuBox (the mailbox) and box_copy: p100_dma_box.cuh, where the router's last block finds them too (FNX_CPU_POST_RR)
 struct CpuDev {   // VRAM
     unsigned seq;    // the card's count of lists
     unsigned want;   // the last list's number, 0 when it was empty
@@ -97,32 +89,6 @@ struct CpuCard {
     bool post_rows = false, hb_direct = false;   // FNX_CPU_POST_ROWS, FNX_CPU_HB_DIRECT: the many-block posts (measuring only)
 };
 
-// rows r0..r1-1 of the window (16 bytes a step), and with row 0 the list and the picks, into the mailbox: this thread's share, and the
-// sum of the 32-bit words it wrote
-__device__ __forceinline__ unsigned box_copy(const int* __restrict__ list, const int* __restrict__ topi, int T, const uint16_t* __restrict__ xh, CpuBox* box, int k, int tid,
-                                             int nth, int r0, int r1) {
-    unsigned sum = 0;
-    const uint4* src = reinterpret_cast<const uint4*>(xh);
-    uint4* dst = reinterpret_cast<uint4*>(box->x);
-    for (int i = r0 * (N / 8) + tid; i < r1 * (N / 8); i += nth) {
-        const uint4 v = src[i];
-        dst[i] = v;
-        sum += v.x + v.y + v.z + v.w;
-    }
-    if (r0 == 0) {
-        for (int i = tid; i < k; i += nth) {
-            const int v = list[1 + i];
-            box->list[i] = v;
-            sum += (unsigned) v;
-        }
-        for (int i = tid; i < T * TOPK; i += nth) {
-            const int v = topi[i];
-            box->topi[i] = v;
-            sum += (unsigned) v;
-        }
-    }
-    return sum;
-}
 
 __global__ void __launch_bounds__(256) k_cpu_publish(Job* gu, Job* dn, const int* __restrict__ njobs, int layer, const int* __restrict__ list,
                                                      const int* __restrict__ topi, int T, const uint16_t* __restrict__ xh, CpuBox* box, CpuDev* d, int mark) {
@@ -980,6 +946,7 @@ void p100_cpu_publish(void* h, Job* gu, Job* dn, const int* njobs, int layer, co
 }
 
 void* p100_cpu_dev(void* h) { return ((CpuCard*) h)->d; }
+void* p100_cpu_box(void* h) { return ((CpuCard*) h)->box_d; }   // FNX_CPU_POST_RR: the router's last block posts into it
 // the window's rows (f16), the list and the picks to the mailbox, on `st`, a stream beside the card's own
 void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, const uint16_t* xh, void* st) {
     auto* c = (CpuCard*) h;

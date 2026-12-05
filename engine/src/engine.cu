@@ -1822,6 +1822,10 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (cpu_sp || (!cpu && over && dma && (fold & 1)))
         rt.box = p100_dma_box(b.dma), rt.dev = p100_dma_dev(b.dma), rt.gu_bytes = L.gu_e_stride, rt.dn_bytes = L.down_e_stride;
     if (over && (fold & 2) && !lat) rt.xh = b.xh16;
+    // FNX_CPU_POST_RR=1: the router's last block posts the CPU's list itself (moe.cuh); not with FNX_CPU_SHARE or FNX_CPU_EXACT
+    static const bool cpu_rr_env = env_int("FNX_CPU_POST_RR", 0) != 0;
+    const bool cpu_rr = cpu_rr_env && cpu && !cpu_sp && rt.xh != nullptr && !p100_cpu_exact_on(b.cpux);
+    if (cpu_rr) rt.cpu_box = p100_cpu_box(b.cpux);
     prof_mark(b, PK_ROUTER);
     router_route(L.router, b.mixed, b.logits, T, b.topi, b.topw, b.jobs_gu, b.jobs_dn, b.njobs, b.st, plan_in_router ? &w.ec : nullptr,
                  lyr, b.cache_list, sh_in ? &L.sh_gu.s : nullptr, 2 * ffs, b.xq, b.sh_gu, &rt);
@@ -1844,7 +1848,8 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         }
         prof_mark(b, PK_CACHE);
         // the planned experts copied into their slots before the MoE kernels read the layer's tables
-        if (live && cpu) {   // the rows, the list and the picks to the card's host thread, on the third stream (the router's last block
+        if (live && cpu && cpu_rr) {   // FNX_CPU_POST_RR: the router's last block posted them
+        } else if (live && cpu) {   // the rows, the list and the picks to the card's host thread, on the third stream (the router's last block
             // numbered the list and marked its jobs): the card's own experts start at once
             if (!rt.xh) p100_f32_f16(b.mixed, (size_t) T * N, b.xh16, b.st);
             ck(cudaEventRecord(b.fork2, b.st), "fork2");
@@ -1890,7 +1895,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
         prof_mark(b, PK_CACHE);
         if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
-            ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
+            if (!cpu_rr) ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
             p100_cpu_take(b.cpux, b.part, T, false, b.st);
         } else {
         if (split2) {

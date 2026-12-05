@@ -19,6 +19,13 @@ had and upstream does not:
   layer of a window runs the hand-off, 33 us a layer even when its list is empty (1.3 ms of a 16.5 ms round on the 8-bit
   file); this takes 0.15 ms of it, about 1 % a round, and changes no value (the yardstick on the CPU path is byte-identical
   with and without it). Both templates set it;
+- **`FNX_CPU_POST_RR=1`**: the router's last block posts the CPU's list, the picks and the window's rows into the mailbox
+  itself (it has the rows in f16 with `FNX_FOLD` 2): no `k_cpu_post` on the third stream and no fork and join of it, which
+  cost a layer about as much again as the post (the events 0.4 ms a round on the 8-bit file, the post 0.2). The yardstick on
+  the CPU path is byte-identical with and without it. And **`FNX_PREFETCH_MIN_T=3`** on the 8-bit profile: the prefetch's
+  plan kernel ran every layer of a 2-row window (0.4 ms a round), where it buys nothing. Together, three interleaved rounds
+  on the 8-bit file: a fresh round 16.6 against 17.8 ms, fresh 112.1 against 107.2 tok/s, edits 213 / 231 against 212 / 228,
+  the read 1,750 either way. The 8-bit template sets both;
 - **the bf16 n-gram projections on `k_gemv_bf16_sm`** (the 4-bit file keeps them in bf16): the window's rows are staged in
   shared memory once a block of 8 output rows instead of read from L2 again by every row's warp, the columns in 1, 2 or 4
   parts so that a window of any size is one launch. The same sums in the same order (the yardstick's file is byte-identical);
@@ -62,13 +69,13 @@ Upstream's `setup.sh DATA --model qwen4_35b` still works here (4-bit, no picture
 
 One box: 2 x P100 at 150 W (one on PCIe x8), 2 x Xeon E5-2696 v3, driver 580.196. Megla's bench.py through the patched
 Strata v0.2.9 server, three rounds with a fresh load each (means; the profiles as `qwen4-setup.sh` writes them, engine
-of this commit), tok/s:
+of this commit; the 8-bit row and the 4-bit read with the cards' clocks pinned, which reads about 2 % faster), tok/s:
 
 | | fresh | edit py / md | a 38,844-token read | writing after it | a picture's first answer, then writing |
 |---|---:|---:|---:|---:|---|
-| **4-bit**, this branch | **118.7** | **226 / 240** | **1,797** | **117.7** | 0.75 s, 111 |
+| **4-bit**, this branch | **118.9** | **226 / 240** | **1,831** | **118.0** | 0.75 s, 111 |
 | upstream's build and profile on this box (one run) | 120.3 | 223 / 240 | 1,685 | 114.9 | no pictures |
-| **8-bit**, this branch | **106.4** | **214 / 229** | **1,719** | **101.7** | 2.61 s, 60 |
+| **8-bit**, this branch | **112.1** | **213 / 231** | **1,750** | **102.2** | 2.62 s, 60 |
 | stock llama.cpp 72a780e, 4-bit (one run) | 43.4 | 44 / 44 | 504 | 38.0 | |
 
 A cold 200,065-token read on 4-bit: 1,678 tok/s, then 104.9 tok/s written (one run).
