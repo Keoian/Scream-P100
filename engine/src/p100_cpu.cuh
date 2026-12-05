@@ -16,15 +16,7 @@ namespace {
 
 constexpr size_t CPU_HDR = 4096;   // the staging buffer's head: n_rows, seq, then each row's place in `part` (its pair, t * TOPK + k)
 static_assert(N % 16 == 0 && (8 + DMA_MAX) * sizeof(int) <= CPU_HDR, "p100_cpu.cuh: a row in 16-byte units, the head's rows in its 4096 bytes");
-struct CpuBox {   // mapped host memory: the card writes the list, the picks and the rows, then seq
-    volatile unsigned seq;
-    int n, T, layer;
-    unsigned sum;                // the sum of every 32-bit word of the list, the picks and the rows: the host thread checks it
-    unsigned pad[3];             // the rows stay on a 16-byte boundary (the kernels copy them 16 bytes a step)
-    int list[DMA_MAX];           // the listed experts (layer * NEXP + expert)
-    int topi[MAXT * TOPK];       // the window's picks, pair t * TOPK + k
-    uint16_t x[MAXT * N];        // the window's FFN input rows, f16
-};
+// CpuBox (the mailbox) and box_copy: p100_dma_box.cuh, where the router's last block finds them too (FNX_CPU_POST_RR)
 struct CpuDev {   // VRAM
     unsigned seq;    // the card's count of lists
     unsigned want;   // the last list's number, 0 when it was empty
@@ -97,32 +89,6 @@ struct CpuCard {
     bool post_rows = false, hb_direct = false;   // FNX_CPU_POST_ROWS, FNX_CPU_HB_DIRECT: the many-block posts (measuring only)
 };
 
-// rows r0..r1-1 of the window (16 bytes a step), and with row 0 the list and the picks, into the mailbox: this thread's share, and the
-// sum of the 32-bit words it wrote
-__device__ __forceinline__ unsigned box_copy(const int* __restrict__ list, const int* __restrict__ topi, int T, const uint16_t* __restrict__ xh, CpuBox* box, int k, int tid,
-                                             int nth, int r0, int r1) {
-    unsigned sum = 0;
-    const uint4* src = reinterpret_cast<const uint4*>(xh);
-    uint4* dst = reinterpret_cast<uint4*>(box->x);
-    for (int i = r0 * (N / 8) + tid; i < r1 * (N / 8); i += nth) {
-        const uint4 v = src[i];
-        dst[i] = v;
-        sum += v.x + v.y + v.z + v.w;
-    }
-    if (r0 == 0) {
-        for (int i = tid; i < k; i += nth) {
-            const int v = list[1 + i];
-            box->list[i] = v;
-            sum += (unsigned) v;
-        }
-        for (int i = tid; i < T * TOPK; i += nth) {
-            const int v = topi[i];
-            box->topi[i] = v;
-            sum += (unsigned) v;
-        }
-    }
-    return sum;
-}
 
 __global__ void __launch_bounds__(256) k_cpu_publish(Job* gu, Job* dn, const int* __restrict__ njobs, int layer, const int* __restrict__ list,
                                                      const int* __restrict__ topi, int T, const uint16_t* __restrict__ xh, CpuBox* box, CpuDev* d, int mark) {
@@ -483,6 +449,32 @@ __global__ void __launch_bounds__(256) k_cpu_check_gh(CpuDev* d, const char* __r
         if (ng) atomicAdd(&d->gdiff, ng);
         if (nh) atomicAdd(&d->hdiff, nh);
     }
+}
+
+// k_cpu_wait and k_cpu_scatter's copy in one launch (FNX_CPU_TAKE1): every block's first thread waits for the host thread's flag as
+// k_cpu_wait does (an empty list: want 0, nothing to wait for or to copy), then the block copies its row of the staging buffer
+__global__ void __launch_bounds__(256) k_cpu_take(CpuDev* d, const char* stage, float* part) {   // no restrict: the rows land while it waits
+    const unsigned want = *(volatile unsigned*) &d->want;
+    if (want == 0) return;
+    if (threadIdx.x == 0) {
+        const long long t0 = clock64();
+        while ((int) (*(volatile unsigned*) &d->flag - want) < 0) {
+            if (*(volatile unsigned*) &d->err & 1u) break;   // another block gave up
+            if (clock64() - t0 > 4000000000LL) {   // ~3 s: the host thread is gone
+                atomicOr(&d->err, 1u);
+                break;
+            }
+        }
+        __threadfence();
+    }
+    __syncthreads();
+    if (*(volatile unsigned*) &d->err & 1u) return;
+    const int* hd = reinterpret_cast<const int*>(stage);
+    const int r = blockIdx.x, tid = threadIdx.x;
+    if (r >= *(volatile const int*) &hd[0] || (unsigned) *(volatile const int*) &hd[1] != want) return;
+    const float4* src = reinterpret_cast<const float4*>(stage + CPU_HDR) + (size_t) r * (N / 4);
+    float4* dst = reinterpret_cast<float4*>(part) + (size_t) *(volatile const int*) &hd[8 + r] * (N / 4);
+    for (int i = tid; i < N / 4; i += 256) dst[i] = src[i];
 }
 
 // a block a row of the staging buffer: into its pair's row of part (check: compared with it instead)
@@ -954,6 +946,7 @@ void p100_cpu_publish(void* h, Job* gu, Job* dn, const int* njobs, int layer, co
 }
 
 void* p100_cpu_dev(void* h) { return ((CpuCard*) h)->d; }
+void* p100_cpu_box(void* h) { return ((CpuCard*) h)->box_d; }   // FNX_CPU_POST_RR: the router's last block posts into it
 // the window's rows (f16), the list and the picks to the mailbox, on `st`, a stream beside the card's own
 void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, const uint16_t* xh, void* st) {
     auto* c = (CpuCard*) h;
@@ -963,8 +956,31 @@ void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, 
     if (e != cudaSuccess) throw std::runtime_error(std::string("cpu post: ") + cudaGetErrorString(e));
 }
 
+// FNX_CPU_TAKE1=3: the down rows of the experts on the card and the CPU's rows in one launch (p100_moe_rows.cuh RowTake): the take
+// is no launch of its own, and the wait for the host thread runs beside the card's own rows. For the path where the router posted
+// the list (FNX_CPU_POST_RR): nothing of the card has to come before the rows
+void p100_cpu_down_take(void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st) {
+    auto* c = (CpuCard*) h;
+    g_row_take = RowTake{reinterpret_cast<const unsigned*>(c->d), reinterpret_cast<const char*>(c->stage_d), part, (int) CPU_HDR, T * TOPK};
+    p100_moe_rows_phase_w(A, sa, jobs, njobs, njobs_cap, T, x, part, 1, st, nullptr, nullptr, nullptr, 0, nullptr);
+    g_row_take = RowTake{};
+}
+
 void p100_cpu_take(void* h, float* part, int T, bool check, void* st) {
     auto* c = (CpuCard*) h;
+    // FNX_CPU_TAKE1=1: the wait and the scatter in one launch (k_cpu_take). A layer whose list is empty still pays for the launches
+    // of its hand-off: on the Qwen4-35B-A3B Q8_0 file (7 GiB of experts in RAM) the hand-off was 1.3 ms of a 16.5 ms round at any
+    // number of rows, against 0.1 ms with every expert on the cards
+    static const bool one = [] {
+        const char* e = std::getenv("FNX_CPU_TAKE1");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (one && !check) {
+        k_cpu_take<<<(unsigned) (T * TOPK), 256, 0, (cudaStream_t) st>>>(c->d, c->stage_d, part);
+        const cudaError_t e1 = cudaGetLastError();
+        if (e1 != cudaSuccess) throw std::runtime_error(std::string("cpu take: ") + cudaGetErrorString(e1));
+        return;
+    }
     k_cpu_wait<<<1, 32, 0, (cudaStream_t) st>>>(c->d);
     k_cpu_scatter<<<(unsigned) (T * TOPK), 256, 0, (cudaStream_t) st>>>(c->d, c->stage_d, part, check ? 1 : 0, c->d);
     const cudaError_t e = cudaGetLastError();

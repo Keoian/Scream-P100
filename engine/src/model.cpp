@@ -263,7 +263,8 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
                 const uintptr_t a0 = ((uintptr_t) t.data + lo + PG - 1) / PG * PG, e0 = ((uintptr_t) t.data + lo + n) / PG * PG;
                 if (e0 <= a0) continue;
                 madvise((void*) a0, e0 - a0, MADV_DONTNEED);
-                if (fd >= 0 && at_offset) posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
+                if (fd >= 0 && at_offset && !env_flag("FNX_KEEP_PAGE_CACHE"))
+                    posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
             }
         });
     for (auto& x : th) x.join();
@@ -1974,7 +1975,10 @@ void model_loaded(Model& m) {
             continue;
         }
         madvise((void*) m.g.shard_base(s), m.g.shard_size(s), MADV_DONTNEED);
-        const int fd = ::open(m.g.shard_path(s).c_str(), O_RDONLY);
+        // FNX_KEEP_PAGE_CACHE=1: the files' pages stay in the page cache (a box with RAM to spare whose model sits on a slow disk
+        // loads again from RAM), and the stager reads through it (gguf.cpp)
+        static const bool keep_cache = env_flag("FNX_KEEP_PAGE_CACHE");
+        const int fd = keep_cache ? -1 : ::open(m.g.shard_path(s).c_str(), O_RDONLY);
         if (fd >= 0) {
             posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(fd);

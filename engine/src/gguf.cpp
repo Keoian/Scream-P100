@@ -453,7 +453,10 @@ Stager::Stager(const Gguf& g, std::vector<Group> groups, int consumers, int ahea
         if (pf < 0) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
         plain_fd_.push_back(pf);
         // a file system without O_DIRECT (tmpfs) is read through the page cache: the same bytes, only slower
-        const int df = ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
+        // FNX_KEEP_PAGE_CACHE=1 (model.cpp): read through the page cache as well, so the next load finds the files there
+        static const bool cached = std::getenv("FNX_KEEP_PAGE_CACHE") && std::atoi(std::getenv("FNX_KEEP_PAGE_CACHE")) != 0;
+        if (cached) errno = EINVAL;
+        const int df = cached ? -1 : ::open(g.shard_path(s).c_str(), O_RDONLY | O_DIRECT);
         if (df < 0 && errno != EINVAL) throw std::runtime_error("stager: cannot open " + g.shard_path(s) + ": " + std::strerror(errno));
         no_direct |= df < 0;
         direct_fd_.push_back(df);

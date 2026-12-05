@@ -159,6 +159,27 @@ void ref_q6_k(const uint8_t* s, int n, float* y) {
             }
     }
 }
+// a Q6_K half block (T_Q6_KH; gguf.cpp, conv::repack_q6_k_halves: Qwen4-35B-A3B's down experts of layers 16-39 as the cards
+// hold them): 128 values in 106 bytes, ql[64] qh[32] sc[8] d, read as ref_q6_k reads a half of its block (the same values)
+void ref_q6_kh(const uint8_t* s, int n, float* y) {
+    for (int b = 0; b < n / 128; ++b, s += 106, y += 128) {
+        const uint8_t* ql = s;
+        const uint8_t* qh = s + 64;
+        const int8_t* sc = (const int8_t*) s + 96;
+        const float d = half_f(rd16(s + 104));
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int8_t q1 = (int8_t) ((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            const int8_t q2 = (int8_t) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            const int8_t q3 = (int8_t) ((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            const int8_t q4 = (int8_t) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            y[l + 0] = d * sc[is + 0] * q1;
+            y[l + 32] = d * sc[is + 2] * q2;
+            y[l + 64] = d * sc[is + 4] * q3;
+            y[l + 96] = d * sc[is + 6] * q4;
+        }
+    }
+}
 void ref_iq4_nl(const uint8_t* s, int n, float* y) {
     for (int b = 0; b < n / 32; ++b, s += 18, y += 32) {
         const float d = half_f(rd16(s));
@@ -217,6 +238,32 @@ FNX_CPUX_SIMD void simd_q5_k(const uint8_t* s, int n, float* y) {
             const __m256i h2 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, u2), u2), c16);
             put32(_mm256_or_si256(_mm256_and_si256(v, m4), h1), _mm256_set1_ps(d * c1), _mm256_set1_ps(-(mn * m1)), y);
             put32(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(v, 4), m4), h2), _mm256_set1_ps(d * c2), _mm256_set1_ps(-(mn * m2)), y + 32);
+        }
+    }
+}
+// T_Q6_KH: the four groups of 32 values (q = 4 low bits from ql, 2 from qh) less 32, times d sc of their 16: ref_q6_kh's
+// products, one multiplication a value (the same floats)
+FNX_CPUX_SIMD void simd_q6_kh(const uint8_t* s, int n, float* y) {
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(3), c32 = _mm256_set1_epi8(32);
+    for (int b = 0; b < n / 128; ++b, s += 106, y += 128) {
+        const __m256i la = _mm256_loadu_si256((const __m256i*) s), lb = _mm256_loadu_si256((const __m256i*) (s + 32));
+        const __m256i qh = _mm256_loadu_si256((const __m256i*) (s + 64));
+        const int8_t* sc = (const int8_t*) s + 96;
+        const float d = half_f(rd16(s + 104));
+        const __m256i q[4] = {
+            _mm256_or_si256(_mm256_and_si256(la, m4), _mm256_slli_epi16(_mm256_and_si256(qh, m3), 4)),
+            _mm256_or_si256(_mm256_and_si256(lb, m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 2), m3), 4)),
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(la, 4), m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 4), m3), 4)),
+            _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lb, 4), m4), _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh, 6), m3), 4))};
+        for (int g = 0; g < 4; ++g) {
+            const __m256i v = _mm256_sub_epi8(q[g], c32);
+            const __m128i v0 = _mm256_castsi256_si128(v), v1 = _mm256_extracti128_si256(v, 1);
+            const __m256 s0 = _mm256_set1_ps(d * (float) sc[2 * g]), s1 = _mm256_set1_ps(d * (float) sc[2 * g + 1]);
+            float* o = y + g * 32;
+            _mm256_storeu_ps(o, _mm256_mul_ps(s0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0))));
+            _mm256_storeu_ps(o + 8, _mm256_mul_ps(s0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v0, 8)))));
+            _mm256_storeu_ps(o + 16, _mm256_mul_ps(s1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v1))));
+            _mm256_storeu_ps(o + 24, _mm256_mul_ps(s1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v1, 8)))));
         }
     }
 }
@@ -280,6 +327,7 @@ size_t row_bytes(uint32_t type, int n) {
         case T_Q4_K: return n % 256 ? 0 : (size_t) n / 256 * 144;
         case T_Q5_K: return n % 256 ? 0 : (size_t) n / 256 * 176;
         case T_Q6_K: return n % 256 ? 0 : (size_t) n / 256 * 210;
+        case T_Q6_KH: return n % 128 ? 0 : (size_t) n / 128 * 106;
         default: return 0;
     }
 }
@@ -294,6 +342,7 @@ const char* type_name(uint32_t type) {
         case T_Q4_K: return "Q4_K";
         case T_Q5_K: return "Q5_K";
         case T_Q6_K: return "Q6_K";
+        case T_Q6_KH: return "Q6_K (half blocks)";
         default: return "?";
     }
 }
@@ -308,6 +357,7 @@ void decode_row_ref(uint32_t type, const uint8_t* src, int n, float* dst) {
         case T_Q4_K: ref_q4_k(src, n, dst); break;
         case T_Q5_K: ref_q5_k(src, n, dst); break;
         case T_Q6_K: ref_q6_k(src, n, dst); break;
+        case T_Q6_KH: ref_q6_kh(src, n, dst); break;
         default: break;
     }
 }
@@ -317,6 +367,7 @@ void decode_row(uint32_t type, const uint8_t* src, int n, float* dst) {
         if (type == T_Q4_K) return simd_q4_k(src, n, dst);
         if (type == T_Q5_K) return simd_q5_k(src, n, dst);
         if (type == T_IQ4_NL) return simd_iq4_nl(src, n, dst);
+        if (type == T_Q6_KH) return simd_q6_kh(src, n, dst);
     }
 #endif
     decode_row_ref(type, src, n, dst);
@@ -617,6 +668,29 @@ FNX_CPUX_SIMD void gu_chunk_kq(const Work& w, const Expert& e, int j0, int j1) {
         if (k < e.n) {
             row_kq<1, K5>(g, w.N, x + k, sp + k, gv);
             row_kq<1, K5>(u, w.N, x + k, sp + k, uv);
+            e.h[(size_t) k * w.ffs + j] = silu(gv[0]) * uv[0];
+        }
+    }
+}
+// gate|up rows [j0, j1) in Q8_0 (Qwen4-35B-A3B's Q8_0 file): row_q8_0 on the N-wide rows, two rows of the window at a time
+FNX_CPUX_SIMD void gu_chunk_q8(const Work& w, const Expert& e, int j0, int j1) {
+    const size_t rb = row_bytes(T_Q8_0, w.N);
+    const float* x[16];
+    for (int k = 0; k < e.n; ++k) x[k] = w.x + (size_t) e.rows[k] * w.x_stride;
+    for (int j = j0; j < j1; ++j) {
+        const uint8_t* g = e.gu + (size_t) j * rb;
+        const uint8_t* u = e.gu + (size_t) (w.ffs + j) * rb;
+        float gv[2], uv[2];
+        int k = 0;
+        for (; k + 2 <= e.n; k += 2) {
+            row_q8_0<2>(g, w.N, x + k, gv);
+            row_q8_0<2>(u, w.N, x + k, uv);
+            e.h[(size_t) k * w.ffs + j] = silu(gv[0]) * uv[0];
+            e.h[(size_t) (k + 1) * w.ffs + j] = silu(gv[1]) * uv[1];
+        }
+        if (k < e.n) {
+            row_q8_0<1>(g, w.N, x + k, gv);
+            row_q8_0<1>(u, w.N, x + k, uv);
             e.h[(size_t) k * w.ffs + j] = silu(gv[0]) * uv[0];
         }
     }
@@ -1036,6 +1110,7 @@ void gu_chunk(const Work& w, const Expert& e, int j0, int j1) {
 #if FNX_CPUX_X86
     if (cpu_simd() && w.gu_type == T_Q4_K) return gu_chunk_kq<false>(w, e, j0, j1);
     if (cpu_simd() && w.gu_type == T_Q5_K) return gu_chunk_kq<true>(w, e, j0, j1);
+    if (cpu_simd() && w.gu_type == T_Q8_0) return gu_chunk_q8(w, e, j0, j1);
 #endif
     alignas(64) float g[MAXN], u[MAXN];
     const size_t rb = row_bytes(w.gu_type, w.N);
