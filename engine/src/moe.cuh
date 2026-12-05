@@ -24,7 +24,7 @@ template <int T> constexpr int rr_rows() { return RR_THREADS / 32 / RR_WPR * rr_
 __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list, int cpu = 0, int* cpu_list = nullptr, int cpu_share = 100) {
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
-    if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
+    if (ec.arena_full && ((p != ec.arena_pool && !ec.arena_all) || lent == 0)) {
         if (lane == 0) {
             list[0] = 0;
             if (cpu == 2) cpu_list[0] = 0;

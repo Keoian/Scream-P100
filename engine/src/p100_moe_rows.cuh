@@ -1018,7 +1018,7 @@ __global__ void __launch_bounds__(256) k_tail_slots(ExpertCache ec, int p, int c
 __device__ __forceinline__ void pf_plan(const int* __restrict__ guess, int T, int layer, const ExpertCache& ec, const int* __restrict__ want, int* list) {
     __shared__ unsigned seen[NEXP / 32];
     const int lane = threadIdx.x, w = min(*want, TOPK), base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
-    if (w <= 0 || (ec.arena_full && (p != ec.arena_pool || lent == 0))) {
+    if (w <= 0 || (ec.arena_full && ((p != ec.arena_pool && !ec.arena_all) || lent == 0))) {
         if (lane == 0) list[0] = 0;
         return;
     }
