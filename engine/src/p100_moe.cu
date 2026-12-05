@@ -573,6 +573,27 @@ void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
     else k_job_v<TY, 128, false><<<dim3(rows, njobs_cap * ((PF_JOB + k4TB - 1) / k4TB)), 128, kJobVSmem<TY, 128>, s>>>(a);
 }
 
+#if FNX_Q35
+// Q5_K (16 of Qwen4-35B-A3B's 40 layers, gate|up and down): its 12 staging words a row do not fit the 128-row tiles at 256 lanes
+// (53 KiB), so jobv_launch runs it on 128 lanes; the 64-row tiles hold it at 256 (32 KiB). FNX_Q5K_V64: 2 (default) down's rows
+// (256 columns a card, what those tiles were made for) and gate|up's, 1 down's only, 0 neither (jobv_launch as before). The same
+// values (the yardstick through the prompt path is byte-identical at 0 and 2). A 38,844-token read on 2 x P100 at 150 W, three
+// interleaved rounds: 1,704 tok/s at 0, 1,815 at 2
+void q5k_v64_launch(const JobArgs& a, int njobs_cap, cudaStream_t s) {
+    static_assert(kJobV64Smem<13, 256> <= 48 * 1024 && PF_JOB <= 2 * k4TB, "p100 moe: Q5_K on the 64-row tiles");
+    k_job_v64<13, 256><<<dim3(unsigned((a.N + 63) / 64), njobs_cap), 256, kJobV64Smem<13, 256>, s>>>(a);
+}
+int q5k_v64_mode() {
+    static const int m = [] {
+        const char* e = std::getenv("FNX_Q5K_V64");
+        const int v = e ? std::atoi(e) : 2;
+        if (v < 0 || v > 2) throw std::runtime_error("FNX_Q5K_V64: 0, 1 (down on the 64-row tiles) or 2 (gate|up too)");
+        return v;
+    }();
+    return m;
+}
+#endif
+
 }  // namespace
 
 // mode 0: k_gemm4_job; 1, 2, 3, 4: FNX_PF_JOBV's kernel (the same bits)
@@ -604,7 +625,14 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
         case T_IQ4_NL: P100_JOB(20); break;
         case T_NVFP4: P100_JOB(40); break;   // edge0_patch.py
         case T_Q4_K: P100_JOB(12); break;   // q4x_patch.py
+#if FNX_Q35
+        case T_Q5_K:
+            if (mode > 0 && q5k_v64_mode() >= (A.n_in <= 640 ? 1 : 2)) q5k_v64_launch(a, njobs_cap, s);
+            else P100_JOB(13);
+            break;
+#else
         case T_Q5_K: P100_JOB(13); break;
+#endif
         case T_Q6_KH: P100_JOB(46); break;   // Qwen4-35B (Q6_K half blocks)
         case T_Q5_1: P100_JOB(7); break;
         case T_Q8_0: P100_JOB(8); break;
