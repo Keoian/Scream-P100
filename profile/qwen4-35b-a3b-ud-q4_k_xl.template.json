@@ -77,7 +77,8 @@
   "FNX_ROUTE_PRIOR": "0",
   "FNX_ROWS_BT": "128",
   "FNX_ROWS_G1": "4",
-  "FNX_SH_IN": "0"
+  "FNX_SH_IN": "0",
+  "FNX_FOLD_ALL": "1"
  },
  "host": "127.0.0.1",
  "family": "qwen4"

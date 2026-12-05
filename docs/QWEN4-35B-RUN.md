@@ -68,13 +68,14 @@ Upstream's `setup.sh DATA --model qwen4_35b` still works here (4-bit, no picture
 
 ## Measured
 
-One box: 2 x P100 at 150 W (one on PCIe x8), 2 x Xeon E5-2696 v3, driver 580.196. Megla's bench.py through the patched
-Strata v0.2.9 server, three rounds with a fresh load each (means; the profiles as `qwen4-setup.sh` writes them, engine
-of this commit; the 8-bit row and the 4-bit read with the cards' clocks pinned, which reads about 2 % faster), tok/s:
+One box: 2 x P100 at 150 W (one on PCIe x8), 2 x Xeon E5-2696 v3, driver 580.196, the cards' clocks pinned. Megla's bench.py
+through the patched Strata v0.2.9 server, three rounds with a fresh load each (means; the profiles as `qwen4-setup.sh`
+writes them; the 4-bit rows with this commit's engine, six and three rounds, the 8-bit row with 41b463c1's), tok/s:
 
 | | fresh | edit py / md | a 38,844-token read | writing after it | a picture's first answer, then writing |
 |---|---:|---:|---:|---:|---|
-| **4-bit**, this branch | **119.0** | **226 / 240** | **1,831** | **118.0** | 0.72 s, 111 |
+| **4-bit**, this branch | **120.4** | **226 / 240** | **1,815** | **119.2** | 0.72 s, 111 |
+| **4-bit with `--dflash2`** | **122.0** | 225 / 240 | 1,810 | 115.6 | 0.72 s, 111 |
 | upstream's build and profile on this box (one run) | 120.3 | 223 / 240 | 1,685 | 114.9 | no pictures |
 | **8-bit**, this branch | **112.1** | **213 / 231** | **1,750** | **102.2** | 2.62 s, 60 |
 | stock llama.cpp 72a780e, 4-bit (one run) | 43.4 | 44 / 44 | 504 | 38.0 | |
@@ -96,13 +97,63 @@ Against llama.cpp on the CPU over 4,995 positions (the same GGUF): top-1 91.75 %
 measure here: our earlier port moved from 0.055 to 0.065 between two and four lanes a gate/up row, the same values in
 another order.
 
+## The DFlash 2 drafter (`--dflash2`)
+
+`qwen4-setup.sh DATA --dflash2` fetches foobarbif's GGUF of RadixArk/Qwen4-35B-A3B-Dflash2 (0.43 GB) and sets
+`FNX_DFLASH2=<it>` (`engine/src/dflash2.hpp`, `dflash2.cu`). The drafter writes up to 7 drafts in one block pass from the
+model's own layer inputs; the model checks every draft as it checks an MTP draft, so **the answers do not change** (the six
+test answers are the same text, byte for byte, with it and without, in every run here).
+
+Six questions through the server, greedy, three rounds (zzzprojectpage's set: two code answers, a story, a code answer
+with thinking, summaries of a 9k- and a 16k-token document), tok/s:
+
+| | Python | Rust | prose | thinking, Python | 9k document | 16k document | average |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| the MTP layer alone | 136.8 | 128.6 | 111.6 | 131.2 | 122.5 | 128.6 | 126.5 |
+| **with `--dflash2`** | **157.0** | **144.6** | 110.6 | **153.5** | 121.8 | 130.5 | **136.4** |
+
+Code is written 12 to 17 % faster; prose, the edits and the reads stay where they were (the table above: fresh +1.4 %, a
+short answer after a 38k read -3 %). A 3,600-token answer and a second turn on it: 147.8 and 145.0 tok/s against 132.1 and
+127.4 (one run each, the same two texts).
+
+- **It costs** 336 MiB of each card (the drafter whole on both: 282 MiB of Q8_0 matrices, rings of 2,560 positions,
+  buffers). The setup script lowers the arena's reserve to 320 MiB, so the K/V pool still reaches 802,176 positions; its own
+  pages before it borrows expert slots fall from 858 to 724 (139,008 positions). Not set up for `--1m` (not measured).
+- **8-bit** takes `FNX_DFLASH2` too, but the script does not offer it: one run each, the six questions 124.5 against 115.2
+  tok/s (Python 141.9 / 124.8, Rust 141.4 / 121.7, thinking 137.5 / 119.8, prose 98.6 / 100.8), fresh 112.2 / 110.9, the edits
+  level, and the short answer after a 38k read 98.4 against 108.3: the drafter's 336 MiB a card leave 224 more experts to
+  the CPU path (2,492 of 10,240 in RAM against 2,268), and a long context needs them.
+- **The feature matters.** The drafter reads the model at layers 20, 24, 28, 32, 36. llama.cpp (qwen4exp.cpp,
+  `hc_stream_mean`) gives it the mean of the four residual streams there; with that its first draft stood 63 % of the time
+  here and 7 drafts gave 2.8 tokens a round. With each layer's mixed input (what the hyper-connection read hands the layer's
+  mixer) it is 71 % and 3.65, on the Python question 4.83 against 3.07. `FNX_DFLASH2_TAP=0` is the mean, for the record.
+- **When a block runs** (`engine/src/session.cpp`; every round still starts with the MTP layer's first draft, 0.9 ms):
+  - the MTP layer's share for its first draft is at least 0.95 (`FNX_DFLASH2_P1`): only where the next tokens can be told
+    do a block's drafts pay for its 3.75 ms and their rows (a window is about 7 ms + 3.2 ms a row here);
+  - the answer's recent blocks kept at least 2 drafts on average (`FNX_DFLASH2_KEEP`; the first two blocks are free, every
+    8th such round tries one again): prose goes back to the chain;
+  - less than half of the answer's recent tokens came from lookup runs (`FNX_DFLASH2_COPY`): an edit's copy is the lookup's.
+  The block's first draft is the surer of its own and the MTP layer's; a further draft is kept while its share among its 16
+  candidates is at least 0.6 and the product of the shares at least 0.55.
+- **How the rules were chosen.** `FNX_DFLASH2_LOG=<file>` writes, for every position of an answer, the MTP chain and the
+  block's drafts with their shares (none used: slow). `engine-q35/d2_policy.py` replays drafting rules over such a log with
+  the measured cost of a window, a block and an MTP call; with the engine's own chain planner modelled it gives the chain's
+  measured speeds within 1 % (the four short questions, bench.py's fresh prompts and edits), and it predicted the table's
+  row (154.7 / 144.6 / 109.5 / 154.8 before the FNX_FOLD_ALL gain) before it was measured.
+- **Checks.** `FNX_DFLASH2_DUMP=<dir>` dumps a block's inputs and every stage; `engine-q35/d2_ref.py` computes the block in
+  numpy after llama.cpp's graphs: all 80 stages agree, the block's hidden rows to 1e-4 of the largest value.
+  `FNX_DFLASH2_STATS=1` prints each answer's rounds by source (chain, block, lookup); `FNX_DFLASH2_PROF=1` a block's stages.
+- A block is 3.7 ms as one graph; run stage by stage (4.1 ms) the gate | up products take 1.1 ms, down 0.8, the attention
+  0.5, the head over the draft vocabulary 0.4.
+
 ## Tried here without a gain (4 Dec, one run each unless said)
 
 - The draft planner's starting costs at this model's own (11.6 / 2.3 / 0.85 ms), a lower floor on a draft's probability
   (0.5, 0.35, none), `--spec 6`, the fitted stop tables, the English draft vocabulary: all within a run's scatter.
 - Prompt chunks of 5,120 and 6,144 rows: the read stays at 1,781-1,785 tok/s and the K/V pool has less.
-- A DFlash 2 drafter in place of the MTP layer (RadixArk/Qwen4-35B-A3B-Dflash2, foobarbif's GGUF), measured in llama.cpp
-  72a780e on the same cards and file: 2.21 / 2.29 tokens a round with 4 / 7 drafts against the MTP layer's 2.34 with 3 on
-  bench.py's prompts; more on Python (3.12 against 2.71), less on documents and in Slovenian. Not ported.
+- The DFlash 2 block started early, beside the draft layer's call, after a block round whose drafts stood: a fifth of such
+  blocks go unused, and they cost the next window what the others save.
+- A choice between the chain and the block by each one's measured tokens per ms: two noisy rates; a few early blocks on a
+  short context turn it to the chain for the rest of an answer (a Rust question 129 tok/s against 145 by the rule in use).
 - The cards' application clocks pinned (`nvidia-smi -ac 715,1328`): reads +1.8 % in three interleaved rounds (1,833
   against 1,801 tok/s), writing the same. A setting of the box, not of this repository.
