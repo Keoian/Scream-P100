@@ -65,6 +65,11 @@ Upstream's `setup.sh DATA --model qwen4_35b` still works here (4-bit, no picture
   `engine/data/expert-routes-qwen4-35b.bin` (their use counted on our prompts), misses on the CPU (`FNX_CPU_EXPERTS=1`, AVX2;
   on a box with slow CPUs delete the line: they are then copied to the cards when picked), the prompt path borrowing expert
   slots while it reads, 262,144 positions.
+  `FNX_CPU_TAKE1=3` there: the CPU's rows are taken in the launch of the card's own down rows (extra rows of blocks in its
+  grid) instead of a launch after it. The same values (the yardstick with experts on the CPU path is byte-identical); three
+  interleaved rounds with the drafter: fresh 115.7 against 113.6 tok/s, edits 214 / 231 against 214 / 230, the six questions
+  126.4 against 126.8 (level), a window of one or two rows 0.2 ms shorter. Not set on 4-bit, where the path only runs deep
+  in a chat (not measured there).
 
 ## Measured
 

@@ -956,6 +956,16 @@ void p100_cpu_post(void* h, int layer, const int* list, const int* topi, int T, 
     if (e != cudaSuccess) throw std::runtime_error(std::string("cpu post: ") + cudaGetErrorString(e));
 }
 
+// FNX_CPU_TAKE1=3: the down rows of the experts on the card and the CPU's rows in one launch (p100_moe_rows.cuh RowTake): the take
+// is no launch of its own, and the wait for the host thread runs beside the card's own rows. For the path where the router posted
+// the list (FNX_CPU_POST_RR): nothing of the card has to come before the rows
+void p100_cpu_down_take(void* h, const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_cap, int T, const uint16_t* x, float* part, void* st) {
+    auto* c = (CpuCard*) h;
+    g_row_take = RowTake{reinterpret_cast<const unsigned*>(c->d), reinterpret_cast<const char*>(c->stage_d), part, (int) CPU_HDR, T * TOPK};
+    p100_moe_rows_phase_w(A, sa, jobs, njobs, njobs_cap, T, x, part, 1, st, nullptr, nullptr, nullptr, 0, nullptr);
+    g_row_take = RowTake{};
+}
+
 void p100_cpu_take(void* h, float* part, int T, bool check, void* st) {
     auto* c = (CpuCard*) h;
     // FNX_CPU_TAKE1=1: the wait and the scatter in one launch (k_cpu_take). A layer whose list is empty still pays for the launches

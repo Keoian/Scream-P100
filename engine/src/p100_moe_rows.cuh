@@ -133,6 +133,18 @@ __device__ __forceinline__ void group_load(const uint8_t* p, const int avail, ui
     for (int i = 0; i < kGrW<TY>; ++i) W[i] = s2 ? (V[i] >> 16) | (V[i + 1] << 16) : V[i];
 }
 
+// FNX_CPU_TAKE1=3 (p100_cpu_down_take): the CPU path's rows taken in the down rows' first launch. Its grid gets n more rows of
+// blocks after the jobs' (a block a staged row: the first block of the row waits for the host thread's flag and copies the row
+// into its place in `part`, as k_cpu_take does); the jobs' blocks are dispatched before them, so they wait in slots that are free.
+// dev: the card's CpuDev as words (1 the list's number, 2 the host thread's flag, 3 the error bits)
+struct RowTake {
+    const unsigned* dev = nullptr;
+    const char* stage = nullptr;
+    float* part = nullptr;
+    int hdr = 0, n = 0;
+};
+thread_local RowTake g_row_take;
+
 struct RowArgs {
     Tabs t;
     const char* wa;
@@ -150,6 +162,11 @@ struct RowArgs {
     const unsigned* wwant;
     const int* wlist;
     int wlayer;
+    // FNX_CPU_TAKE1=3 (RowTake): the grid's rows from tk_y0 on are the CPU's staged rows
+    const unsigned* tk_dev;
+    const char* tk_stage;
+    float* tk_part;
+    int tk_hdr, tk_y0, tk_n;
     unsigned* werr;
 };
 
@@ -276,6 +293,32 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
     constexpr int RUNS = kRunsGr<TY>, GB = kGrBytes<TY>;
     extern __shared__ uint4 tab[];
     const int tid = int(threadIdx.x), ji = int(blockIdx.y);
+    if (a.tk_n && ji >= a.tk_y0) {   // FNX_CPU_TAKE1=3: a staged row of the CPU path (k_cpu_take's steps)
+        if (blockIdx.x != 0) return;
+        unsigned* dv = const_cast<unsigned*>(a.tk_dev);
+        const unsigned want = *(volatile unsigned*) &dv[1];
+        if (want == 0) return;
+        if (tid == 0) {
+            const long long t0 = clock64();
+            while ((int) (*(volatile unsigned*) &dv[2] - want) < 0) {
+                if (*(volatile unsigned*) &dv[3] & 1u) break;   // another block gave up
+                if (clock64() - t0 > 4000000000LL) {   // ~3 s: the host thread is gone
+                    atomicOr(&dv[3], 1u);
+                    break;
+                }
+            }
+            __threadfence();
+        }
+        __syncthreads();
+        if (*(volatile unsigned*) &dv[3] & 1u) return;
+        const int* hd = reinterpret_cast<const int*>(a.tk_stage);
+        const int r = ji - a.tk_y0;
+        if (r >= *(volatile const int*) &hd[0] || (unsigned) *(volatile const int*) &hd[1] != want) return;
+        const float4* src = reinterpret_cast<const float4*>(a.tk_stage + a.tk_hdr) + (size_t) r * (a.N / 4);
+        float4* dst = reinterpret_cast<float4*>(a.tk_part) + (size_t) *(volatile const int*) &hd[8 + r] * (a.N / 4);
+        for (int i = tid; i < a.N / 4; i += BT) dst[i] = src[i];
+        return;
+    }
     if (ji >= *a.njobs) return;
     const Job* const J = a.jobs + ji;
     int we_i = __ldg(&J->w);
@@ -354,7 +397,7 @@ __global__ void __launch_bounds__(BT) k_moe_rows(RowArgs a) {
 template <int TY, int BT, int G = kRowG<TY>>
 void rows_launch_bt(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     constexpr size_t smem = size_t(TabU<TY>::n) * 16;
-    const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap);
+    const dim3 grid((a.N + BT / G - 1) / (BT / G), njobs_cap + a.tk_n);
     if (T <= 1) k_moe_rows<TY, 1, BT, G><<<grid, BT, smem, s>>>(a);
     else if (T == 2) k_moe_rows<TY, 2, BT, G><<<grid, BT, smem, s>>>(a);
     else if (T == 3) k_moe_rows<TY, 3, BT, G><<<grid, BT, smem, s>>>(a);
@@ -465,6 +508,8 @@ void p100_moe_rows_phase_w(const DW& A, size_t sa, const Job* jobs, const int* n
     a.phase = phase;
     a.ldcg = rows_ldcg();
     a.wdone = phase == 2 ? done : nullptr, a.wwant = want, a.wlist = list, a.wlayer = layer, a.werr = err;
+    if (phase == 1 && g_row_take.n > 0)
+        a.tk_dev = g_row_take.dev, a.tk_stage = g_row_take.stage, a.tk_part = g_row_take.part, a.tk_hdr = g_row_take.hdr, a.tk_y0 = njobs_cap, a.tk_n = g_row_take.n;
     switch (A.type) {
         case T_IQ3_XXS: rows_launch<18>(a, T, njobs_cap, s); break;
         case T_IQ3_S: rows_launch<21>(a, T, njobs_cap, s); break;

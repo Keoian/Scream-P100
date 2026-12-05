@@ -35,7 +35,7 @@
   "FNX_COPY_THREADS": "256",
   "FNX_CPU_EXPERTS": "1",
   "FNX_CPU_POST_RR": "1",
-  "FNX_CPU_TAKE1": "1",
+  "FNX_CPU_TAKE1": "3",
   "FNX_DMA_SPLIT": "2",
   "FNX_DRAFT_CALL_MS": "1.5",
   "FNX_DRAFT_MIN_P": "0.7",

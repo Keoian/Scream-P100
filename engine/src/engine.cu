@@ -1895,9 +1895,14 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
         if (lat) lat_swiglu_h16(b.gu, ffs, P, b.h16, b.topi, L.lat_esc, nullptr, b.st);
         else swiglu_h16(b.gu, ffs, P, b.h16, b.st);
         if (pf_wait && split) p100_dma_wait2(b.dma, b.st);
-        p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
+        // FNX_CPU_TAKE1=3: the CPU's rows in the down rows' launch (no launch of its own for the take; with FNX_CPU_POST_RR)
+        static const bool take_down = env_int("FNX_CPU_TAKE1", 0) == 3;
+        const bool tk = take_down && cpu && !cpu_sp && cpu_rr && !lat;
+        if (tk) p100_cpu_down_take(b.cpux, L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, b.st);
+        else p100_moe_rows_phase(L.down_e, L.down_e_stride, b.jobs_dn, b.njobs, P, T, b.h16, b.part, 1, b.st);
         prof_mark(b, PK_CACHE);
-        if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
+        if (tk) {
+        } else if (cpu && !cpu_sp) {   // the CPU's rows instead of a copy and a second phase (the third stream's post joins here: the rows cannot come before it)
             if (!cpu_rr) ck(cudaStreamWaitEvent(b.st, b.join2, 0), "join2 wait");
             p100_cpu_take(b.cpux, b.part, T, false, b.st);
         } else {
