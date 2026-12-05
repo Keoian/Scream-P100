@@ -45,6 +45,7 @@ says otherwise, the speed effects were measured on earlier builds of this engine
 | `FNX_PF_CONV` | 3 | 0 | ours | the prompt path's `hc` read without needless f32/f16 conversions (bits 1, 2) | none | with the next two: long read 838 → 879, fresh +1.6 % (`split59`) |
 | `FNX_QSA_TILE` | 1 | 0 | ours | attention-selection scores computed in tiles | none | (above) |
 | `FNX_FOLD` | 7 | 0 | ours | small window launches folded into their neighbours (bits 1, 2, 4) | none | (above) |
+| `FNX_FOLD_ALL` | 1 (Qwen4 profile) | 0 | ours | `FNX_FOLD` bit 2 also on windows that miss no expert (every expert on the cards): the f32-to-f16 launch of each layer goes into the router's blocks | none | Qwen4-35B-A3B, 150 W: fresh 120.0 → 121.3 tok/s |
 | `FNX_QSA_SEL` | 1 | 0 | ours | attention selection: a lower bound from the top 1,024 first, then work on candidates only | none | reads at 279k → 505k tokens +14.2 %; below 60k in the noise |
 | `FNX_PF_PREP` | 1 | 0 | ours | `k_hcb_prep` loads a row's four streams before the first block sum | none | part of the 835 → 906 step |
 | `FNX_PF_STAGE_ALL`, `FNX_PF_STAGE_MIB`, `FNX_PF_TAIL_MIB` | 1, 1024, 3000 | 0, 384, 2450 | ours (`STAGE_MIB`: Strata) | while reading, the staging buffer holds every missing expert of the largest layer (568 MiB), so no expert is read across PCIe in place; `TAIL` must cover two staging buffers and the lent buffers | none | part of the 835 → 906 step |

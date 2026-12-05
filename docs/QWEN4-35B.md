@@ -175,6 +175,7 @@ Flash-Next's build does not change. Every Qwen4 path is behind `FNX_Q35` or a te
 | `FNX_PF_LEND`, `FNX_PF_STAGE_ALL` | 0, 0 | lending the prompt path's buffers from expert slots dropped writing after a read to 27 tok/s here, where no expert waits in RAM |
 | `FNX_PF_PASS` | 4 | reading 1,597 → 1,627 (3: 1,563) |
 | `FNX_ROWS_G1`, `FNX_ROWS_BT`, `FNX_HC1` | 4, 128, 5 | fresh writing 117.5 → 122.4 together |
+| `FNX_FOLD_ALL` | 1 | `FNX_FOLD` 2 (the router's blocks write the window's f16 rows) also when every expert is on the cards: a launch a layer less. The same values (the yardstick's file byte for byte). On 2 x P100 at 150 W, three interleaved rounds: fresh writing 120.0 → 121.3, the short answer after a 38,844-token read 114.9 → 116.2, edits and the read level |
 | `--spec 4 --lookup 15` | | the MTP drafter and prompt lookup as in Flash-Next's profiles. With lookup 3, fresh writing was 2 % faster but edits were 18 % slower. |
 
 Tried and dropped on 4 Dec:
