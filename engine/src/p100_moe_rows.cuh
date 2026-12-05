@@ -426,8 +426,433 @@ inline int rows_ldcg() {
     return v;
 }
 
+// FNX_ROWS_W=1 (5 Dec 2026): Qwen4-35B's Q4_K and Q5_K gate|up rows (2048 values, 1152 or 1408 B) a warp a row. The G = 4 launch gives each lane
+// two whole groups of its row, so a warp's 16-byte loads land 288 B apart in 32 places; here lane l loads 32 bytes of block l / 4
+// (the codes of runs 2l and 2l + 1; Q5_K: and the block's qh) and the block's head, so a warp reads its row in one piece. The window's rows of x go to shared
+// memory once a block (a pair of runs 144 B apart: no bank conflicts). The sums are the G = 4 kernel's bit for bit: each run's
+// half2 chain the same, its float added in the same order (part p = lanes 8p .. 8p+7 in run order), the parts as its xor 1, xor 2.
+// FNX_ROWS_WRB: rows (warps) a block, 4, 8 or 16 (the default). Windows of up to 4 rows, phases 0 and 1; the rest as before. An expert
+// table's matrices start 16-byte aligned (slots and copies at multiples of the stride)
+// Only with FNX_ROWS_G1=4, whose launches (gate|up G = 4, down G = 1) give the order these kernels keep
+inline bool rows_w_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("FNX_ROWS_W");
+        const char* g = std::getenv("FNX_ROWS_G1");
+        return e && std::atoi(e) != 0 && g && std::atoi(g) == 4;
+    }();
+    return on;
+}
+inline int rows_w_rb() {
+    static const int v = [] {
+        const char* e = std::getenv("FNX_ROWS_WRB");
+        const int r = e ? std::atoi(e) : 16;
+        if (r != 4 && r != 8 && r != 16) throw std::runtime_error("FNX_ROWS_WRB: 4, 8 or 16 rows a block");
+        return r;
+    }();
+    return v;
+}
+inline constexpr int kWX = 32 * 9 * 16;   // a token's staged x: 32 pairs of runs, 128 B and 16 B of padding each
+
+template <int TY, int TT, int RB>
+__global__ void __launch_bounds__(RB * 32) k_moe_rows_w(RowArgs a) {
+    constexpr unsigned GB = TY == 13 ? 176u : 144u, QS = TY == 13 ? 48u : 16u;   // block bytes, its codes' offset
+    extern __shared__ uint4 xs[];   // [TT][32 pairs][9]: run r's 4 words at pair r / 2, from word 4 (r & 1)
+    const int tid = int(threadIdx.x), lane = tid & 31, ji = int(blockIdx.y);
+    if (ji >= *a.njobs) return;
+    const Job* const J = a.jobs + ji;
+    const int we_i = __ldg(&J->w);
+    if (a.phase == 1 && we_i < 0) return;
+    const int n = min(TT, __ldg(&J->n));
+    for (int e = tid; e < n * 256; e += RB * 32) {
+        const int k = e >> 8, u = e & 255, r = u >> 2, q = u & 3;
+        xs[k * 288 + (r >> 1) * 9 + (r & 1) * 4 + q] = __ldg(a.X + (__ldg(&J->y[k]) * 256 + u));   // ldx_u 256 (K 2048)
+    }
+    __syncthreads();
+    const int row = int(blockIdx.x) * RB + (tid >> 5);
+    if (row >= a.N) return;
+    // the expert's matrix from the table (a VRAM slot or its pinned copy) or at wa + e * sa; offsets in 32 bits (Pascal multiplies 64-bit
+    // numbers in many XMADs; the launch checks sa * NEXP < 2^32)
+    const uint8_t* bp = reinterpret_cast<const uint8_t*>(a.ep ? a.ep[we_i] : a.wa + unsigned(we_i) * unsigned(a.sa)) + (unsigned(row) * (8u * GB) + unsigned(lane >> 2) * GB);
+    const int c = lane & 3;
+    const uint4 hd = __ldg(reinterpret_cast<const uint4*>(bp));
+    const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(bp + QS + 32 * c)), q1 = __ldg(reinterpret_cast<const uint4*>(bp + QS + 16 + 32 * c));
+    const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    uint32_t hw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    if constexpr (TY == 13) {   // qh[32]: bit IB of byte j is value j's fifth bit in run IB
+        const uint4 h0 = __ldg(reinterpret_cast<const uint4*>(bp + 16)), h1 = __ldg(reinterpret_cast<const uint4*>(bp + 32));
+        hw[0] = h0.x, hw[1] = h0.y, hw[2] = h0.z, hw[3] = h0.w, hw[4] = h1.x, hw[5] = h1.y, hw[6] = h1.z, hw[7] = h1.w;
+    }
+    float cs[2][TT];
+#pragma unroll
+    for (int h2 = 0; h2 < 2; ++h2) {
+        const int IB = 2 * c + h2;
+        uint32_t rw[10];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            rw[k] = (qw[k] >> (4 * h2)) & 0x0F0F0F0Fu;
+            if constexpr (TY == 13) rw[k] |= ((hw[k] >> IB) & 0x01010101u) << 4;
+        }
+        rw[8] = hd.x;
+        {   // get_scale_min_k4 for sub-block IB: bytes IB & 3 of the head's words 1, 2, 3
+            const int sh = 8 * (IB & 3);
+            const uint32_t A = (hd.y >> sh) & 255u, B = (hd.z >> sh) & 255u, C = (hd.w >> sh) & 255u;
+            rw[9] = IB < 4 ? (A & 63u) | ((B & 63u) << 8) : ((C & 15u) | ((A >> 6) << 4)) | (((C >> 4) | ((B >> 6) << 4)) << 8);
+        }
+        uint4 o[4];
+        {   // kq_finish<12/13> with the 0x64 bytes from the permute itself (the same bits as its permute | 0x64006400)
+            const half2 sa = dup_f(h2f(uint16_t(rw[8])) * float(rw[9] & 255u)), sb = dup_f(-h2f(uint16_t(rw[8] >> 16)) * float(rw[9] >> 8));
+            const half2 o1024 = as_half2(0x64006400u);
+#define P100_KW(v, sel) as_u32(__hfma2(__hsub2(as_half2(__byte_perm((v), 0x64646464u, (sel))), o1024), sa, sb))
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                o[j] = make_uint4(P100_KW(rw[2 * j], 0x4140u), P100_KW(rw[2 * j], 0x4342u), P100_KW(rw[2 * j + 1], 0x4140u), P100_KW(rw[2 * j + 1], 0x4342u));
+#undef P100_KW
+        }
+#pragma unroll
+        for (int k = 0; k < TT; ++k) {
+            cs[h2][k] = 0.0f;
+            if (k >= n) continue;
+            const uint4* xr = xs + k * 288 + lane * 9 + h2 * 4;
+            half2 h = as_half2(0u);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint4 x = xr[q];
+                h = __hfma2(as_half2(o[q].x), as_half2(x.x), h);
+                h = __hfma2(as_half2(o[q].y), as_half2(x.y), h);
+                h = __hfma2(as_half2(o[q].z), as_half2(x.z), h);
+                h = __hfma2(as_half2(o[q].w), as_half2(x.w), h);
+            }
+            const float2 f = __half22float2(h);
+            cs[h2][k] = f.x + f.y;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < TT; ++k) {
+        if (k >= n) break;
+        float sv = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float v0 = __shfl_sync(0xffffffffu, cs[0][k], (lane & 24) + j);
+            const float v1 = __shfl_sync(0xffffffffu, cs[1][k], (lane & 24) + j);
+            sv += v0;
+            sv += v1;
+        }
+        sv += __shfl_xor_sync(0xffffffffu, sv, 8);
+        sv += __shfl_xor_sync(0xffffffffu, sv, 16);
+        if (lane == 0) a.Y[__ldg(&J->out[k]) * a.N + row] = sv;
+    }
+}
+
+template <int TY, int RB>
+void rows_w_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
+    const dim3 grid((a.N + RB - 1) / RB, njobs_cap);
+    if (T <= 1) k_moe_rows_w<TY, 1, RB><<<grid, RB * 32, 1 * kWX, s>>>(a);
+    else if (T == 2) k_moe_rows_w<TY, 2, RB><<<grid, RB * 32, 2 * kWX, s>>>(a);
+    else if (T == 3) k_moe_rows_w<TY, 3, RB><<<grid, RB * 32, 3 * kWX, s>>>(a);
+    else k_moe_rows_w<TY, 4, RB><<<grid, RB * 32, 4 * kWX, s>>>(a);
+}
+
+// FNX_ROWS_W, windows of 5 .. 16 rows (5 Dec 2026): gate|up as k_moe_rows_w, but the lane's two runs decoded once and kept, x staged 4 rows
+// at a time, and each token's chain added by one lane from shared memory (lane 8p + k adds part p of token k in run order, the parts as
+// xor 8, xor 16): the same floats in the same order, bit for bit. RB 8 rows a block; every thread reaches every barrier (no early exits)
+template <int TY, int RB>
+__global__ void __launch_bounds__(RB * 32) k_moe_rows_w2(RowArgs a) {
+    constexpr unsigned GB = TY == 13 ? 176u : 144u, QS = TY == 13 ? 48u : 16u;
+    extern __shared__ uint4 sm[];
+    uint4* xs = sm;   // [4][288]
+    const int tid = int(threadIdx.x), lane = tid & 31, wp = tid >> 5, ji = int(blockIdx.y);
+    if (ji >= *a.njobs) return;   // the block's
+    const Job* const J = a.jobs + ji;
+    const int we_i = __ldg(&J->w);
+    if (a.phase == 1 && we_i < 0) return;
+    const int n = min(MAXT, __ldg(&J->n));
+    const int row = int(blockIdx.x) * RB + wp, c = lane & 3;   // the launch checks N % RB == 0
+    const uint8_t* bp = reinterpret_cast<const uint8_t*>(a.ep ? a.ep[we_i] : a.wa + unsigned(we_i) * unsigned(a.sa)) + (unsigned(row) * (8u * GB) + unsigned(lane >> 2) * GB);
+    const uint4 hd = __ldg(reinterpret_cast<const uint4*>(bp));
+    const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(bp + QS + 32 * c)), q1 = __ldg(reinterpret_cast<const uint4*>(bp + QS + 16 + 32 * c));
+    const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+    uint32_t hw[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    if constexpr (TY == 13) {
+        const uint4 h0 = __ldg(reinterpret_cast<const uint4*>(bp + 16)), h1 = __ldg(reinterpret_cast<const uint4*>(bp + 32));
+        hw[0] = h0.x, hw[1] = h0.y, hw[2] = h0.z, hw[3] = h0.w, hw[4] = h1.x, hw[5] = h1.y, hw[6] = h1.z, hw[7] = h1.w;
+    }
+    float* tb = reinterpret_cast<float*>(sm + 4 * 288) + wp * (2 * 4 * 33);   // the warp's [2][4][33] run sums
+    uint4 o[2][4];
+    for (int c0 = 0; c0 < n; c0 += 4) {
+        const int m = min(4, n - c0);
+        if (c0) __syncthreads();
+        for (int e = tid; e < m * 256; e += RB * 32) {
+            const int k = e >> 8, u = e & 255, r = u >> 2, q = u & 3;
+            xs[k * 288 + (r >> 1) * 9 + (r & 1) * 4 + q] = __ldg(a.X + (__ldg(&J->y[c0 + k]) * 256 + u));
+        }
+        __syncthreads();
+        if (c0 == 0) {
+#pragma unroll
+            for (int h2 = 0; h2 < 2; ++h2) {
+                const int IB = 2 * c + h2;
+                uint32_t rw[10];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    rw[k] = (qw[k] >> (4 * h2)) & 0x0F0F0F0Fu;
+                    if constexpr (TY == 13) rw[k] |= ((hw[k] >> IB) & 0x01010101u) << 4;
+                }
+                rw[8] = hd.x;
+                const int sh = 8 * (IB & 3);
+                const uint32_t A = (hd.y >> sh) & 255u, B = (hd.z >> sh) & 255u, C = (hd.w >> sh) & 255u;
+                rw[9] = IB < 4 ? (A & 63u) | ((B & 63u) << 8) : ((C & 15u) | ((A >> 6) << 4)) | (((C >> 4) | ((B >> 6) << 4)) << 8);
+                const half2 sa = dup_f(h2f(uint16_t(rw[8])) * float(rw[9] & 255u)), sb = dup_f(-h2f(uint16_t(rw[8] >> 16)) * float(rw[9] >> 8));
+                const half2 o1024 = as_half2(0x64006400u);
+#define P100_KW(v, sel) as_u32(__hfma2(__hsub2(as_half2(__byte_perm((v), 0x64646464u, (sel))), o1024), sa, sb))
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    o[h2][j] = make_uint4(P100_KW(rw[2 * j], 0x4140u), P100_KW(rw[2 * j], 0x4342u), P100_KW(rw[2 * j + 1], 0x4140u), P100_KW(rw[2 * j + 1], 0x4342u));
+#undef P100_KW
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+#pragma unroll
+            for (int h2 = 0; h2 < 2; ++h2) {
+                float v = 0.0f;
+                if (k < m) {
+                    const uint4* xr = xs + k * 288 + lane * 9 + h2 * 4;
+                    half2 h = as_half2(0u);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const uint4 x = xr[q];
+                        h = __hfma2(as_half2(o[h2][q].x), as_half2(x.x), h);
+                        h = __hfma2(as_half2(o[h2][q].y), as_half2(x.y), h);
+                        h = __hfma2(as_half2(o[h2][q].z), as_half2(x.z), h);
+                        h = __hfma2(as_half2(o[h2][q].w), as_half2(x.w), h);
+                    }
+                    const float2 f = __half22float2(h);
+                    v = f.x + f.y;
+                }
+                tb[(4 * h2 + k) * 33 + lane] = v;
+            }
+        }
+        __syncwarp();
+        const int p = lane >> 3, k = lane & 7;
+        float sv = 0.0f;
+        if (k < 4) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sv += tb[k * 33 + 8 * p + j];
+                sv += tb[(4 + k) * 33 + 8 * p + j];
+            }
+        }
+        sv += __shfl_xor_sync(0xffffffffu, sv, 8);
+        sv += __shfl_xor_sync(0xffffffffu, sv, 16);
+        if (p == 0 && k < m) a.Y[__ldg(&J->out[c0 + k]) * a.N + row] = sv;
+        __syncwarp();
+    }
+}
+template <int TY>
+void rows_w2_launch(const RowArgs& a, int njobs_cap, cudaStream_t s) {
+    constexpr int RB = 8;
+    k_moe_rows_w2<TY, RB><<<dim3(a.N / RB, njobs_cap), RB * 32, 4 * kWX + RB * 2 * 4 * 33 * 4, s>>>(a);
+}
+
+// FNX_ROWS_W, down (K 256: a card's half of Qwen4-35B's 512): Q5_K (176 B a row) and Q6_K half blocks (212 B a row) 4 lanes a row, 8 rows a
+// warp, each lane two runs. The G = 1 launch gives a lane a whole row (a warp's loads 176 or 212 B apart); here a lane's run sums go to
+// the row's first lane in run order, so the float sum is the G = 1 lane's. Q6_K's half blocks are 2-byte aligned: the block's rows are
+// copied whole into shared memory first. A run's half2 sum as row_run's (kq_finish<13> / <46>; q - 32 as (q + 1024) - 1056, exact)
+template <int TY>
+__device__ __forceinline__ float rd_run(const uint32_t (&rw)[10], const uint4* xr) {
+    uint4 o[4];
+    if constexpr (TY == 13) {
+        const half2 sa = dup_f(h2f(uint16_t(rw[8])) * float(rw[9] & 255u)), sb = dup_f(-h2f(uint16_t(rw[8] >> 16)) * float(rw[9] >> 8));
+        const half2 o1024 = as_half2(0x64006400u);
+#define P100_KW(v, sel) as_u32(__hfma2(__hsub2(as_half2(__byte_perm((v), 0x64646464u, (sel))), o1024), sa, sb))
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[j] = make_uint4(P100_KW(rw[2 * j], 0x4140u), P100_KW(rw[2 * j], 0x4342u), P100_KW(rw[2 * j + 1], 0x4140u), P100_KW(rw[2 * j + 1], 0x4342u));
+#undef P100_KW
+    } else {
+        const float dd = h2f(uint16_t(rw[8]));
+        const half2 a0 = dup_f(dd * float(int8_t(rw[9] & 255u))), a1 = dup_f(dd * float(int8_t((rw[9] >> 8) & 255u)));
+        const half2 o1056 = as_half2(0x64206420u);
+#define P100_KW6(v, sel, a) as_u32(__hmul2(__hsub2(as_half2(__byte_perm((v), 0x64646464u, (sel))), o1056), (a)))
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const half2 a = j < 2 ? a0 : a1;
+            o[j] = make_uint4(P100_KW6(rw[2 * j], 0x4140u, a), P100_KW6(rw[2 * j], 0x4342u, a), P100_KW6(rw[2 * j + 1], 0x4140u, a), P100_KW6(rw[2 * j + 1], 0x4342u, a));
+        }
+#undef P100_KW6
+    }
+    half2 h = as_half2(0u);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint4 x = xr[q];
+        h = __hfma2(as_half2(o[q].x), as_half2(x.x), h);
+        h = __hfma2(as_half2(o[q].y), as_half2(x.y), h);
+        h = __hfma2(as_half2(o[q].z), as_half2(x.z), h);
+        h = __hfma2(as_half2(o[q].w), as_half2(x.w), h);
+    }
+    const float2 f = __half22float2(h);
+    return f.x + f.y;
+}
+
+template <int TY, int TT, int RB>
+__global__ void __launch_bounds__(RB * 32) k_moe_rows_d(RowArgs a) {
+    constexpr int RBYTES = TY == 13 ? 176 : 212, ROWS = RB * 8;
+    extern __shared__ uint4 sm[];
+    uint4* xs = sm;              // [TT][8 runs][5]: 64 B and 16 B of padding a run
+    uint4* wsm = sm + TT * 40;   // Q6_K: the block's rows
+    const int tid = threadIdx.x, lane = tid & 31, ji = blockIdx.y;
+    if (ji >= *a.njobs) return;
+    const Job* const J = a.jobs + ji;
+    const int we_i = __ldg(&J->w);
+    if (a.phase == 1 && we_i < 0) return;
+    const int n = min(TT, __ldg(&J->n));
+    const int row0 = int(blockIdx.x) * ROWS;
+    const int rl = (tid >> 5) * 8 + (lane >> 2), c = lane & 3, row = row0 + rl;
+    const uint8_t* eb = reinterpret_cast<const uint8_t*>(a.ep ? a.ep[we_i] : a.wa + unsigned(we_i) * unsigned(a.sa));
+    uint4 hd, h0, h1, q0, q1;
+    if constexpr (TY == 13) {
+        const uint8_t* bp = eb + unsigned(row) * 176u;
+        hd = __ldg(reinterpret_cast<const uint4*>(bp));
+        h0 = __ldg(reinterpret_cast<const uint4*>(bp + 16));
+        h1 = __ldg(reinterpret_cast<const uint4*>(bp + 32));
+        q0 = __ldg(reinterpret_cast<const uint4*>(bp + 48 + 32 * c));
+        q1 = __ldg(reinterpret_cast<const uint4*>(bp + 64 + 32 * c));
+    } else {
+        const uint4* src = reinterpret_cast<const uint4*>(eb + unsigned(row0) * 212u);
+        for (int e = tid; e < ROWS * 212 / 16; e += RB * 32) wsm[e] = __ldg(src + e);
+    }
+    for (int e = tid; e < n * 32; e += RB * 32) {
+        const int k = e >> 5, u = e & 31;
+        xs[k * 40 + (u >> 2) * 5 + (u & 3)] = __ldg(a.X + (__ldg(&J->y[k]) * 32 + u));
+    }
+    __syncthreads();
+    float ca[TT], cb[TT];
+    if constexpr (TY == 13) {
+        const uint32_t qw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+        const uint32_t hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+#pragma unroll
+        for (int h2 = 0; h2 < 2; ++h2) {
+            const int IB = 2 * c + h2;
+            uint32_t rw[10];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) rw[k] = ((qw[k] >> (4 * h2)) & 0x0F0F0F0Fu) | (((hw[k] >> IB) & 0x01010101u) << 4);
+            rw[8] = hd.x;
+            const int sh = 8 * (IB & 3);
+            const uint32_t A_ = (hd.y >> sh) & 255u, B_ = (hd.z >> sh) & 255u, C_ = (hd.w >> sh) & 255u;
+            rw[9] = IB < 4 ? (A_ & 63u) | ((B_ & 63u) << 8) : ((C_ & 15u) | ((A_ >> 6) << 4)) | (((C_ >> 4) | ((B_ >> 6) << 4)) << 8);
+#pragma unroll
+            for (int k = 0; k < TT; ++k) {
+                float v = 0.0f;
+                if (k < n) v = rd_run<13>(rw, xs + k * 40 + IB * 5);
+                if (h2 == 0) ca[k] = v; else cb[k] = v;
+            }
+        }
+    } else {   // Q6_K: lane c takes half c >> 1, runs IB = c & 1 and (c & 1) + 2 (the same ql bytes, low and high nibbles)
+        const int hh = c >> 1, p = rl * 212 + hh * 106, sh = (p & 3) * 8;
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(wsm) + (p >> 2);
+        const int QL = 32 * (c & 1);
+        uint32_t ql[8], qh[8];
+        {
+            uint32_t t[9];
+#pragma unroll
+            for (int i = 0; i < 9; ++i) t[i] = s32[QL / 4 + i];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) ql[i] = __funnelshift_r(t[i], t[i + 1], sh);
+        }
+        uint32_t tail[3];
+        {
+            uint32_t t[12];
+#pragma unroll
+            for (int i = 0; i < 12; ++i) t[i] = s32[16 + i];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) qh[i] = __funnelshift_r(t[i], t[i + 1], sh);
+#pragma unroll
+            for (int i = 0; i < 3; ++i) tail[i] = __funnelshift_r(t[8 + i], t[9 + i], sh);   // bytes 96..107: scales[8], d
+        }
+#pragma unroll
+        for (int h2 = 0; h2 < 2; ++h2) {
+            const int IB = (c & 1) + 2 * h2, NSH = 4 * h2, HSH = 2 * IB;
+            uint32_t rw[10];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) rw[k] = ((ql[k] >> NSH) & 0x0F0F0F0Fu) | (((qh[k] >> HSH) & 0x03030303u) << 4);
+            rw[8] = tail[2] & 0xffffu;
+            rw[9] = (tail[IB >> 1] >> (16 * (IB & 1))) & 0xffffu;
+            const int r = 4 * hh + IB;
+#pragma unroll
+            for (int k = 0; k < TT; ++k) {
+                float v = 0.0f;
+                if (k < n) v = rd_run<46>(rw, xs + k * 40 + r * 5);
+                if (h2 == 0) ca[k] = v; else cb[k] = v;
+            }
+        }
+    }
+    const int base = lane & ~3;
+#pragma unroll
+    for (int k = 0; k < TT; ++k) {
+        if (k >= n) break;
+        float s = 0.0f;
+        if constexpr (TY == 13) {   // runs 0..7: lane 0's a, b, lane 1's a, b, ...
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float v0 = __shfl_sync(0xffffffffu, ca[k], base + j), v1 = __shfl_sync(0xffffffffu, cb[k], base + j);
+                s += v0;
+                s += v1;
+            }
+        } else {   // runs 0..7: lane 0's a, lane 1's a, lane 0's b, lane 1's b, then lanes 2 and 3 the same
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const float v0 = __shfl_sync(0xffffffffu, ca[k], base + 2 * g), v1 = __shfl_sync(0xffffffffu, ca[k], base + 2 * g + 1);
+                const float v2 = __shfl_sync(0xffffffffu, cb[k], base + 2 * g), v3 = __shfl_sync(0xffffffffu, cb[k], base + 2 * g + 1);
+                s += v0;
+                s += v1;
+                s += v2;
+                s += v3;
+            }
+        }
+        if (c == 0) a.Y[__ldg(&J->out[k]) * a.N + row] = s;
+    }
+}
+template <int TY, int RB>
+void rows_d_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
+    const dim3 g(a.N / (RB * 8), njobs_cap);
+    const int w6 = TY == 46 ? RB * 8 * 212 + 16 : 0;   // +16: the last half block's word past its d
+    if (T <= 1) k_moe_rows_d<TY, 1, RB><<<g, RB * 32, 1 * 640 + w6, s>>>(a);
+    else if (T == 2) k_moe_rows_d<TY, 2, RB><<<g, RB * 32, 2 * 640 + w6, s>>>(a);
+    else if (T == 3) k_moe_rows_d<TY, 3, RB><<<g, RB * 32, 3 * 640 + w6, s>>>(a);
+    else if (T == 4) k_moe_rows_d<TY, 4, RB><<<g, RB * 32, 4 * 640 + w6, s>>>(a);
+    else if (T <= 6) k_moe_rows_d<TY, 6, RB><<<g, RB * 32, 6 * 640 + w6, s>>>(a);   // FNX_ROWS_W windows of 5 .. 16 (patch 6)
+    else if (T <= 8) k_moe_rows_d<TY, 8, RB><<<g, RB * 32, 8 * 640 + w6, s>>>(a);
+    else if (T <= 12) k_moe_rows_d<TY, 12, RB><<<g, RB * 32, 12 * 640 + w6, s>>>(a);
+    else k_moe_rows_d<TY, 16, RB><<<g, RB * 32, 16 * 640 + w6, s>>>(a);
+}
+
 template <int TY>
 void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
+    if (std::getenv("FNX_ROWS_W_LOG")) {   // which launches take FNX_ROWS_W (once a type and size)
+        static int seen[64] = {};
+        const int key = (TY & 63);
+        if (!seen[key]++ || seen[key] == 1000)
+            std::fprintf(stderr, "fnx: rows TY %d K %d N %d T %d phase %d row_bytes %zu sa %zu ep %d wa%%16 %d ldx_u %d on %d\n", TY, a.K, a.N, T, a.phase,
+                         a.row_bytes, a.sa, a.ep != nullptr, int(reinterpret_cast<uintptr_t>(a.wa) & 15), a.ldx_u, int(rows_w_on()));
+    }
+    if constexpr (TY == 12 || TY == 13) {   // FNX_ROWS_W
+        if (rows_w_on() && a.phase != 2 && a.K == 2048 && a.row_bytes == (TY == 13 ? 1408u : 1152u) && (T <= 4 || (T <= MAXT && a.N % 8 == 0)) && (a.ep || (reinterpret_cast<uintptr_t>(a.wa) & 15) == 0) &&
+            (a.sa & 15) == 0 && a.sa * NEXP < (size_t(1) << 32) && a.ldx_u == 256) {
+            if (T > 4) { rows_w2_launch<TY>(a, njobs_cap, s); return; }   // windows of 5 .. 16 (patch 6)
+            const int rb = rows_w_rb();
+            if (rb == 4) rows_w_launch<TY, 4>(a, T, njobs_cap, s);
+            else if (rb == 8) rows_w_launch<TY, 8>(a, T, njobs_cap, s);
+            else rows_w_launch<TY, 16>(a, T, njobs_cap, s);
+            return;
+        }
+    }
+    if constexpr (TY == 13 || TY == 46) {   // FNX_ROWS_W, down
+        // not with FNX_CPU_TAKE1=3: the CPU's staged rows ride in k_moe_rows' grid (tk_n), which these kernels do not have
+        if (rows_w_on() && !a.tk_n && a.phase != 2 && a.K == 256 && a.row_bytes == (TY == 13 ? 176u : 212u) && T <= MAXT &&
+            (a.ep || (reinterpret_cast<uintptr_t>(a.wa) & 15) == 0) && (a.sa & 15) == 0 && a.sa * NEXP < (size_t(1) << 32) && a.ldx_u == 32 && a.N % 32 == 0) {
+            if constexpr (TY == 13) rows_d_launch<13, 2>(a, T, njobs_cap, s);
+            else rows_d_launch<46, 4>(a, T, njobs_cap, s);
+            return;
+        }
+    }
     static const int bt1 = rows_bt("FNX_ROWS_BT"), bt2 = rows_bt("FNX_ROWS_BT2");
     // FNX_NOC_FILE g2 (IDEJE 34): phase 2's rows with 4 or 8 lanes, so one row's weights are not one lane's (the sums add in another order)
     // 9: by the window (mikro/noc_test.cu): gate|up 8 lanes up to T 4, else 4; down 4 lanes up to T 4, else as phase 1

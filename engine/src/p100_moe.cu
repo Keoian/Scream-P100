@@ -576,8 +576,9 @@ void jobv_launch(const JobArgs& a, int njobs_cap, int mode, cudaStream_t s) {
 #if FNX_Q35
 // Q5_K (16 of Qwen4-35B-A3B's 40 layers, gate|up and down): its 12 staging words a row do not fit the 128-row tiles at 256 lanes
 // (53 KiB), so jobv_launch runs it on 128 lanes; the 64-row tiles hold it at 256 (32 KiB). FNX_Q5K_V64: 2 (default) down's rows
-// (256 columns a card, what those tiles were made for) and gate|up's, 1 down's only, 0 neither (jobv_launch as before). A 38,844-token
-// read on 2 x P100 at 150 W, one run each: 1,649 / 1,694 / 1,756 tok/s at 0 / 1 / 2
+// (256 columns a card, what those tiles were made for) and gate|up's, 1 down's only, 0 neither (jobv_launch as before). The same
+// values (the yardstick through the prompt path is byte-identical at 0 and 2). A 38,844-token read on 2 x P100 at 150 W, three
+// interleaved rounds: 1,704 tok/s at 0, 1,815 at 2
 void q5k_v64_launch(const JobArgs& a, int njobs_cap, cudaStream_t s) {
     static_assert(kJobV64Smem<13, 256> <= 48 * 1024 && PF_JOB <= 2 * k4TB, "p100 moe: Q5_K on the 64-row tiles");
     k_job_v64<13, 256><<<dim3(unsigned((a.N + 63) / 64), njobs_cap), 256, kJobV64Smem<13, 256>, s>>>(a);

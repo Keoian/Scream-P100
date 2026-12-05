@@ -50,6 +50,7 @@
   "FNX_EXPERT_PROFILE": "{{RELEASE}}/engine/data/expert-routes-q35.bin",
   "FNX_EXPERT_RAM_GIB": "0",
   "FNX_FOLD": "7",
+  "FNX_FOLD_ALL": "1",
   "FNX_HC1": "5",
   "FNX_MTP_NORM_STREAMS": "1",
   "FNX_NUMA_RING": "0",
@@ -82,6 +83,7 @@
   "FNX_ROUTE_PRIOR": "0",
   "FNX_ROWS_BT": "128",
   "FNX_ROWS_G1": "4",
+  "FNX_ROWS_W": "1",
   "FNX_SH_IN": "0"
  }
 }

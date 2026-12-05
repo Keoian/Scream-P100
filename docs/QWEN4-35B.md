@@ -25,14 +25,16 @@ the test set of our Flash-Next builds, through the OpenAI API with the profile `
 - code edits in a Python and a Markdown file;
 - a 36,406-token read.
 
-| Test | **Qwen4-35B-A3B, ours** | llama.cpp `72a780e`, same cards (layer split) |
-|---|---|---|
-| Fresh writing (12 prompts) | **121.2** tok/s | 42.3 |
-| Edits, Python / Markdown | **230 / 241** | — |
-| Reading 36,406 tokens | **1,594** | 554 (15,917 tokens) |
-| Writing right after that read | **116** | 35.8 |
+| Test | **Qwen4-35B-A3B, ours (5 Dec)** | 4 Dec | llama.cpp `72a780e`, same cards (layer split) |
+|---|---|---|---|
+| Fresh writing (12 prompts) | **145.2** tok/s | 121.2 | 42.3 |
+| Edits, Python / Markdown | **272.0 / 284.5** | 230 / 241 | — |
+| Reading 36,406 tokens | **1,681** | 1,594 | 554 (15,917 tokens) |
+| Writing right after that read | **137.4** | 116 | 35.8 |
 
-At 185 W a card the same read takes 1,767 tok/s.
+5 Dec: Keoian's Q5_K prompt tiles (#30) and `FNX_FOLD_ALL` (#29), and the hc and expert row kernels of a contributor's patch
+set (`FNX_ROWS_W`); the code edits' answers are byte for byte those of 4 Dec. On 4 Dec's engine, at 185 W a card, the read
+took 1,767 tok/s.
 
 The other profile we measured (64k, nothing borrowed from the experts) wrote fresh answers at 122.4 and edits at
 231 / 242. For scale, on the same test set Inkling 2 Mini (`ink2`, 256k) does 81.4 / 170.6 / 167.6 and reads 37.6k tokens of
@@ -41,13 +43,13 @@ its own tokenizer at 796.
 **Deep in one conversation** (the profile's settings, 125 W). Each step adds to the same conversation, reads the new part
 and writes 200 tokens:
 
-| Conversation | Read (new part) | Writing at that depth |
-|---|---|---|
-| 30,282 tokens | 1,633 tok/s | 107.7 tok/s |
-| 137,446 | 1,543 | 103.4 |
-| 266,044 | 1,367 | 90.5 |
-| 529,364 | 1,136 | 84.2 |
-| 748,048 | 888 | 72.7 |
+| Conversation | Read (new part), 5 Dec | Writing at that depth, 5 Dec | 4 Dec: read / writing |
+|---|---|---|---|
+| 30,282 tokens | 1,736 tok/s | 125.6 tok/s | 1,633 / 107.7 |
+| 137,446 | 1,632 | 123.6 | 1,543 / 103.4 |
+| 266,044 | 1,437 | 101.1 | 1,367 / 90.5 |
+| 529,364 | 1,200 | 95.4 | 1,136 / 84.2 |
+| 748,048 | 956 | 82.1 | 888 / 72.7 |
 
 The cards hold all of the experts at the start. As a conversation grows, its K/V pages take expert slots (`FNX_ARENA=1`),
 and the experts they push out are copied in from RAM when a token picks them. That is part of why writing slows with depth.
@@ -150,6 +152,61 @@ The patch also drops transformers' `{% generation %}` tags, which plain Jinja do
 same. Everything in the patch sits behind the config's `"family": "qwen4"`, so the same Strata checkout still serves
 Flash-Next as before.
 
+## A DFlash 2 drafter beside the MTP layer (`FNX_DFLASH2`, off by default)
+
+`FNX_DFLASH2=<gguf>` in the profile's `env` loads the DFlash2 drafter trained for this model
+([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)) from its Q8_0 GGUF (0.43 GB; for
+example `dflash2-Qwen4-35B-A3B-Q8_0.gguf` of `foobarbif/Qwen4-35B-A3B-DFlash2-GGUF`). One block pass writes up to 7 drafts
+from the model's own layer inputs. The model checks every draft as it checks the MTP layer's, so **the answers do not
+change**: six greedy test answers were the same text, byte for byte, with it and without, in each of three rounds.
+
+Measured on 2 x P100 at 150 W a card (two Xeon E5-2696 v3) with the 768k profile above, with `FNX_DFLASH2` and
+`FNX_ARENA_RESERVE_MIB=320` against the profile as it is; three rounds, interleaved, a fresh load each, tok/s:
+
+| six questions through the server, greedy | Python | Rust | a story | Python with thinking | a 9k document's summary | a 16k document's | average |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| the profile as it is | 136.5 | 126.1 | 110.4 | 133.0 | 120.8 | 128.9 | 125.9 |
+| **with the drafter** | **161.6** | **141.6** | 108.0 | **151.9** | 121.2 | 128.6 | **135.5** |
+
+| bench.py | fresh (12 prompts) | edits, Python / Markdown | reading 38,844 tokens | writing right after it |
+|---|---:|---|---:|---:|
+| the profile as it is | 120.3 | 220 / 239 | 1,703 | 115.1 |
+| with the drafter | 121.7 | 222 / 237 | 1,696 | 113.4 |
+
+Code is written 12 to 18 % faster. A story is 2 % slower and the short answer after a long read 1.5 %: an answer's first
+blocks are tried before the rules below send it back to the chain. The edits and the read stay where they were.
+
+- **It costs** 336 MiB of each card: the drafter is whole on both (282 MiB of Q8_0 matrices, rings of 2,560 positions,
+  buffers). With `FNX_ARENA_RESERVE_MIB=320` (512 without the setting) the profile still loads its 786,432 positions; the
+  K/V pool reaches 812,544 instead of 838,272, and its own pages before it borrows expert slots are 778 instead of 912.
+- **What it reads.** The mixed input of the token mixer of layers 20, 24, 28, 32, 36 (counted from 0; the file's
+  `dflash.target_layers`): what each of these layers' first hyper-connection read hands its mixer, in the windows and on the
+  prompt path. SGLang, where the drafter is served, captures the same rows (sgl-project/sglang#55182). llama.cpp's master
+  gives a drafter the mean of the four streams instead (`hc_stream_mean`), and ggml-org/llama.cpp#33695 changes that for
+  this drafter. Here the mean (`FNX_DFLASH2_TAP=0`, for the record) had the first draft stand 63 % of the time and 7 drafts
+  give 2.8 tokens a round; the mixed input 71 % and 3.65.
+- **When a block runs** (`engine/src/session.cpp`; every round still starts with the MTP layer's first draft):
+  - the MTP layer's share for its first draft is at least 0.95 (`FNX_DFLASH2_P1`): only where the next tokens can be told
+    do a block's drafts pay for its 3 ms and their rows;
+  - the answer's recent blocks kept at least 2 drafts on average (`FNX_DFLASH2_KEEP`; the first two blocks are free, every
+    8th such round tries one again): prose goes back to the chain;
+  - less than half of the answer's recent tokens came from lookup runs (`FNX_DFLASH2_COPY`): an edit's copy is the lookup's.
+
+  The block's first draft is the surer of its own and the MTP layer's; a further draft is kept while its share among its 16
+  candidates is at least 0.6 and the product of the shares at least 0.55 (`FNX_DFLASH2_QMIN`, `FNX_DFLASH2_PMIN`).
+  `FNX_DFLASH2_MODE=2` runs a block every round, `0` none.
+- **How the rules were chosen.** `FNX_DFLASH2_LOG=<file>` writes, for every position of an answer, the MTP chain's and the
+  block's drafts with their shares (none used: slow). `engine-q35/d2_policy.py` replays drafting rules over such a log with
+  the cost of a window, a block and an MTP call (`D2_COST` for another machine's). It gave the chain's measured speeds
+  within 1 % and the block's before they were measured.
+- **Checks.** `FNX_DFLASH2_DUMP=<dir>` dumps a block's inputs and every stage; `engine-q35/d2_ref.py` computes the block in
+  numpy after llama.cpp's graphs (`dflash.cpp`, `dflash2.cpp`): all 80 stages agree. `FNX_DFLASH2_STATS=1` prints each
+  answer's rounds by source (chain, block, lookup), `FNX_DFLASH2_PROF=1` a block's stages.
+- A block is 3.0 ms as one graph a card. Its products run on the engine's Q8_0 kernels with the input rows as q8_1
+  (`FNX_DFLASH2_Q8=0`: a float kernel, 3.7 ms). Half precision would not be faster on a P100: cuBLAS over f16 weights at 8
+  rows takes 0.153 ms for a layer's gate | up and 0.125 for its down, the Q8_0 kernel with its quantization 0.144 and 0.116.
+- Not done: `setup.sh` neither downloads the drafter nor writes the two settings; the Flash-Next build has no drafter.
+
 ## What changed in the engine
 
 | Change | Where |
@@ -158,6 +215,8 @@ Flash-Next as before.
 | **Merged tensors read as their parts.** The newer GGUF converter merges `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject`. The loader adds row views under the old names, so the rest of the engine sees Flash-Next's layout. | `gguf.cpp` |
 | **Q6_K experts, repacked for Pascal.** Layers 16-39 keep their down experts in Q6_K. One 210-byte group of 128 rows does not fit the P100's 48 KB of shared memory, so the loader repacks each super-block into two half blocks (`T_Q6_KH`, 106 bytes each, the same values). The expert kernels read them in decode and prompt paths. | `tensor_convert.hpp`, `p100_iq_gemm.cuh`, `p100_moe_rows.cuh`, `p100_moe.cu`, `kernels.cu` |
 | **Down experts split by whole super-blocks.** Half of a down row is 256 values, one K-quant super-block. | `model.cpp` |
+| **Q5_K prompt rows on the 64-row tiles** (`FNX_Q5K_V64`, 2 by default). Sixteen of the 40 layers keep their experts in Q5_K. Its 12 staging words a row do not fit the 128-row tiles at 256 lanes (53 KiB), so the prompt path ran them on 128 lanes; the 64-row tiles hold them at 256 (32 KiB). The same values: the yardstick with 500 tokens of each text through the prompt path is byte-identical. A 38,844-token read on 2 x P100 at 150 W, three interleaved rounds: 1,704 → 1,815 tok/s, the rest level. `1`: the down rows only, `0`: as before. | `p100_moe.cu` |
+| **hc and expert row kernels for the decode windows** (5 Dec, from a contributor's patch set). hc: with 64 shares on 56 blocks, a column's idle lanes take the block's second share at once, so every share's weights are in flight before the barrier (Qwen4's build only). Expert rows (`FNX_ROWS_W=1` with `FNX_ROWS_G1=4`, set in the profile): gate\|up and down rows in kernels that add in the order of the launches they replace. The code edits' answers byte for byte as before; fresh writing 122.2 → 145.2, edits 229.8 / 241.3 → 272.0 / 284.5, the answer after a 36k read 115.8 → 137.4. | `hc.cuh`, `p100_moe_rows.cuh` |
 | **The draft layer from the GGUF.** The draft layer is `blk.40`. Its `eh_proj` splits into the embedding and hidden halves, and `hc_head` is the mixer (`--mtp nextn`). | `model.cpp` |
 | **P100 attention kernels for 8 query heads a KV head.** Flash-Next has 12. Reading went from 1,240 to 1,596 tok/s against the generic kernels. | `p100_attn.cuh` |
 | **`FNX_ROWS_G1`**: the decode expert kernels give a row 4 lanes when it is short (gate and up: 512 values) and 1 lane when it is one super-block (down). Fresh writing went from 118.3 to 122.4. | `p100_moe_rows.cuh` |
@@ -175,6 +234,7 @@ Flash-Next's build does not change. Every Qwen4 path is behind `FNX_Q35` or a te
 | `FNX_PF_LEND`, `FNX_PF_STAGE_ALL` | 0, 0 | lending the prompt path's buffers from expert slots dropped writing after a read to 27 tok/s here, where no expert waits in RAM |
 | `FNX_PF_PASS` | 4 | reading 1,597 → 1,627 (3: 1,563) |
 | `FNX_ROWS_G1`, `FNX_ROWS_BT`, `FNX_HC1` | 4, 128, 5 | fresh writing 117.5 → 122.4 together |
+| `FNX_FOLD_ALL` | 1 | `FNX_FOLD` 2 (the router's blocks write the window's f16 rows) also when every expert is on the cards: a launch a layer less. The same values (the yardstick's file byte for byte). On 2 x P100 at 150 W, three interleaved rounds: fresh writing 120.0 → 121.3, the short answer after a 38,844-token read 114.9 → 116.2, edits and the read level |
 | `--spec 4 --lookup 15` | | the MTP drafter and prompt lookup as in Flash-Next's profiles. With lookup 3, fresh writing was 2 % faster but edits were 18 % slower. |
 
 Tried and dropped on 4 Dec:
