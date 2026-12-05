@@ -60,6 +60,9 @@ void q16_gemv(const int8_t* q, const float* d16, int rows, int cols, const void*
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
 void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st);   // the same, bf16 weights
+#if FNX_Q35
+void gemv_bf16_rows(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st);   // many rows: x staged in shared memory
+#endif
 
 // the hyper-connection read (build_hc_mix) with the previous half's write folded in when bo_prev is not null:
 // R' = R + bo_prev * 2 sigmoid(inj_prev / HC); R <- R'; mixed = mean_c xn_c * sigmoid(up . silu(down . xn / HC));

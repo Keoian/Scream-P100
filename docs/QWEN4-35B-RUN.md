@@ -18,7 +18,11 @@ had and upstream does not:
 - **`FNX_CPU_TAKE1=1`**: the CPU hand-off's wait and scatter in one launch (`k_cpu_take`). With any expert in RAM every
   layer of a window runs the hand-off, 33 us a layer even when its list is empty (1.3 ms of a 16.5 ms round on the 8-bit
   file); this takes 0.15 ms of it, about 1 % a round, and changes no value (the yardstick on the CPU path is byte-identical
-  with and without it). Both templates set it.
+  with and without it). Both templates set it;
+- **the bf16 n-gram projections on `k_gemv_bf16_sm`** (the 4-bit file keeps them in bf16): the window's rows are staged in
+  shared memory once a block of 8 output rows instead of read from L2 again by every row's warp, the columns in 1, 2 or 4
+  parts so that a window of any size is one launch. The same sums in the same order (the yardstick's file is byte-identical);
+  0.14 -> 0.12 ms a round at 2 rows, 0.74 -> 0.39 at 16 (`FNX_PLE_BF16_SM=0`: the kernel before).
 
 ## Set up
 
@@ -62,7 +66,7 @@ of this commit), tok/s:
 
 | | fresh | edit py / md | a 38,844-token read | writing after it | a picture's first answer, then writing |
 |---|---:|---:|---:|---:|---|
-| **4-bit**, this branch | **118.4** | **224 / 238** | **1,798** | **117.1** | 0.73 s, 111 |
+| **4-bit**, this branch | **118.7** | **226 / 240** | **1,797** | **117.7** | 0.75 s, 111 |
 | upstream's build and profile on this box (one run) | 120.3 | 223 / 240 | 1,685 | 114.9 | no pictures |
 | **8-bit**, this branch | **106.4** | **214 / 229** | **1,719** | **101.7** | 2.61 s, 60 |
 | stock llama.cpp 72a780e, 4-bit (one run) | 43.4 | 44 / 44 | 504 | 38.0 | |

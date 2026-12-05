@@ -1675,7 +1675,11 @@ void prof_collect(int T) {
 // a layer-1 n-gram matrix on the window's n-gram rows (b.ple_emb; b.xq their q8_1 copy): the Q8_0 path, or bf16 rows as the file
 // has them (Qwen4-35B-A3B UD-Q4_K_XL) on the float rows
 void Engine::ple_dense(const DW& W, CardBuf& b, float* out, int T) {
+#if FNX_Q35
+    if (W.type == T_BF16 && W.p) gemv_bf16_rows((const uint16_t*) W.p, b.ple_emb, out, W.n_out, W.n_in, T, b.st);
+#else
     if (W.type == T_BF16 && W.p) gemv_bf16((const uint16_t*) W.p, b.ple_emb, out, W.n_out, W.n_in, T, b.st);
+#endif
     else dense(W, b.xq, out, b, T);
 }
 

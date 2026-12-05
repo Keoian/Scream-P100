@@ -287,6 +287,47 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
     }
 }
 
+#if FNX_Q35
+// k_gemv_f32<T, 1, true> with the window's rows staged in shared memory once a block of 8 output rows (gemv_bf16_rows: Qwen4-35B-A3B
+// UD-Q4_K_XL's bf16 n-gram projections, 10,240 output rows): a warp a row read every x row from L2 again, 84 MB a window row.
+// The columns go in TILES parts so that T rows of a part fit (T rows of N / TILES floats, at most 40 KB): 1 part to 5 rows, 2 to 10,
+// 4 to 16. Each sum takes k_gemv_f32's steps in its order (a lane's chunks in ascending order into one sum, then the warp's)
+template <int T, int TILES>
+__global__ void __launch_bounds__(256) k_gemv_bf16_sm(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows) {
+    constexpr int NC = N / 4 / 32, CT = NC / TILES, XT = N / 4 / TILES;   // float4 chunks a lane; of them a part; a row's float4 a part
+    static_assert(NC % TILES == 0 && (size_t) T * XT * 16 <= 44 * 1024, "k_gemv_bf16_sm: the window's rows of a part in shared memory");
+    __shared__ float4 xs[T * XT];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, row = blockIdx.x * 8 + warp;
+    const uint2* w2 = reinterpret_cast<const uint2*>(W + (size_t) min(row, rows - 1) * N);
+    float a[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) a[t] = 0.f;
+#pragma unroll 1
+    for (int part = 0; part < TILES; ++part) {
+        if (part) __syncthreads();   // the part before is read
+        for (int i = threadIdx.x; i < T * XT; i += 256)
+            xs[i] = reinterpret_cast<const float4*>(x + (size_t) (i / XT) * N)[part * XT + i % XT];
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < CT; ++i) {
+            const uint2 u = __ldg(w2 + (part * CT + i) * 32 + lane);
+            const float4 w = make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float4 b = xs[t * XT + i * 32 + lane];
+                a[t] += w.x * b.x + w.y * b.y + w.z * b.z + w.w * b.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) a[t] = wsum(a[t]);
+    if (row < rows && lane < T)
+#pragma unroll
+        for (int t = 0; t < T; ++t)
+            if (t == lane) y[(size_t) t * rows + row] = a[t];
+}
+#endif
+
 // k_gemv_f32<T, 4>'s block for `row`, in a block of Q8S_THREADS (warps past the four take no columns), the same sums
 template <int T>
 __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows,
@@ -1177,6 +1218,43 @@ void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int
     }
     ck_launch("gemv_bf16");
 }
+
+#if FNX_Q35
+// gemv_bf16 for a matrix of many rows (the n-gram projections): k_gemv_bf16_sm, one launch (FNX_PLE_BF16_SM=0: gemv_bf16's
+// kernel, the same bits)
+void gemv_bf16_rows(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st) {
+    static const bool sm = [] {
+        const char* e = std::getenv("FNX_PLE_BF16_SM");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    if (!sm || rows < 1024) return gemv_bf16(W, x, y, rows, n, T, st);
+    if (n != N) throw std::runtime_error("gemv_bf16_rows: rows of N columns only");
+    cudaStream_t s = (cudaStream_t) st;
+    const unsigned grid = (unsigned) ((rows + 7) / 8);
+#define FNX_BF16_SM(t, parts) k_gemv_bf16_sm<t, parts><<<grid, 256, 0, s>>>(W, x, y, rows)
+    switch (T) {
+        case 1: FNX_BF16_SM(1, 1); break;
+        case 2: FNX_BF16_SM(2, 1); break;
+        case 3: FNX_BF16_SM(3, 1); break;
+        case 4: FNX_BF16_SM(4, 1); break;
+        case 5: FNX_BF16_SM(5, 1); break;
+        case 6: FNX_BF16_SM(6, 2); break;
+        case 7: FNX_BF16_SM(7, 2); break;
+        case 8: FNX_BF16_SM(8, 2); break;
+        case 9: FNX_BF16_SM(9, 2); break;
+        case 10: FNX_BF16_SM(10, 2); break;
+        case 11: FNX_BF16_SM(11, 4); break;
+        case 12: FNX_BF16_SM(12, 4); break;
+        case 13: FNX_BF16_SM(13, 4); break;
+        case 14: FNX_BF16_SM(14, 4); break;
+        case 15: FNX_BF16_SM(15, 4); break;
+        case 16: FNX_BF16_SM(16, 4); break;
+        default: throw std::runtime_error("gemv_bf16_rows: T out of range");
+    }
+#undef FNX_BF16_SM
+    ck_launch("gemv_bf16_rows");
+}
+#endif
 
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st) {
     if (n != N) throw std::runtime_error("gemv_f32: rows of N columns only");
