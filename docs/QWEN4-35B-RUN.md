@@ -25,7 +25,8 @@ had and upstream does not:
   the CPU path is byte-identical with and without it. And **`FNX_PREFETCH_MIN_T=3`** on the 8-bit profile: the prefetch's
   plan kernel ran every layer of a 2-row window (0.4 ms a round), where it buys nothing. Together, three interleaved rounds
   on the 8-bit file: a fresh round 16.6 against 17.8 ms, fresh 112.1 against 107.2 tok/s, edits 213 / 231 against 212 / 228,
-  the read 1,750 either way. The 8-bit template sets both;
+  the read 1,750 either way. Both templates set both: on the 4-bit file they act once a long chat has taken expert slots (a
+  938,595-token chat written at 74.5 tok/s against 69.3, one run);
 - **the bf16 n-gram projections on `k_gemv_bf16_sm`** (the 4-bit file keeps them in bf16): the window's rows are staged in
   shared memory once a block of 8 output rows instead of read from L2 again by every row's warp, the columns in 1, 2 or 4
   parts so that a window of any size is one launch. The same sums in the same order (the yardstick's file is byte-identical);
@@ -73,7 +74,7 @@ of this commit; the 8-bit row and the 4-bit read with the cards' clocks pinned, 
 
 | | fresh | edit py / md | a 38,844-token read | writing after it | a picture's first answer, then writing |
 |---|---:|---:|---:|---:|---|
-| **4-bit**, this branch | **118.9** | **226 / 240** | **1,831** | **118.0** | 0.75 s, 111 |
+| **4-bit**, this branch | **119.0** | **226 / 240** | **1,831** | **118.0** | 0.72 s, 111 |
 | upstream's build and profile on this box (one run) | 120.3 | 223 / 240 | 1,685 | 114.9 | no pictures |
 | **8-bit**, this branch | **112.1** | **213 / 231** | **1,750** | **102.2** | 2.62 s, 60 |
 | stock llama.cpp 72a780e, 4-bit (one run) | 43.4 | 44 / 44 | 504 | 38.0 | |
@@ -84,7 +85,7 @@ A cold read of 938,595 tokens with the `--1m` profiles, then 300 tokens, then a 
 
 | | read | writing at that depth | the second turn |
 |---|---:|---:|---|
-| 4-bit, 1M profile | 909 tok/s | 69.3 tok/s (60.8 without the CPU path) | 28 tokens read, 938,894 reused, 71.2 tok/s |
+| 4-bit, 1M profile | 919 tok/s | 74.5 tok/s (69.3 before `FNX_CPU_POST_RR`, 60.8 without the CPU path) | 28 tokens read, 938,894 reused, 69.3 tok/s |
 | 8-bit, 1M profile | 1,284 tok/s | 69.8 tok/s | 28 read, 938,894 reused, 59.2 tok/s |
  Both configs pass a functional check in every round
 through the server (an answer without thinking, a tool call, the answer after its result, a second turn of a chat, a
