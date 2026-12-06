@@ -1502,6 +1502,20 @@ static int qsa_cm_dev() {
     return dev;
 }
 void qsa_set_cm(unsigned* cm) { qsa_cm_[qsa_cm_dev()] = cm; }
+// FNX_QSA_SELSTAT=1: k_idx_select_c's counts on the current card (on at the engine's start, printed at its end)
+void qsa_sel_stats(bool print) {
+    static const bool on = env_int("FNX_QSA_SELSTAT", 0) != 0;
+    if (!on) return;
+    if (!print) {
+        const int one = 1;
+        cudaMemcpyToSymbol(qsa_stat_on_d, &one, sizeof one);
+        return;
+    }
+    unsigned long long v[4] = {};
+    if (cudaMemcpyFromSymbol(v, qsa_stat_d, sizeof v) != cudaSuccess) return;
+    std::fprintf(stderr, "fnx: FNX_QSA_SELSTAT card %d: %llu rows past 2048 blocks, %llu through the full passes, %.0f candidates a row, %.0f chunks a row (SEL=2)\n",
+                 qsa_cm_dev(), v[0], v[1], v[0] ? (double) v[2] / (double) v[0] : 0.0, v[0] ? (double) v[3] / (double) v[0] : 0.0);
+}
 int qsa_cm_words() { return QSA_CM; }
 
 // FNX_QSA_SELTEST=1 (a check, at the engine's start on each card): FNX_QSA_SEL=2's cells against FNX_QSA_SEL=1's on rows of made-up

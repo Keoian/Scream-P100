@@ -390,6 +390,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_ncells = dalloc<int>(MAXT);
         if (env_int("FNX_QSA_SEL", 0) == 2) qsa_set_cm(dalloc<unsigned>((size_t) MAXT * qsa_cm_words()));
         if (env_int("FNX_QSA_SELTEST", 0)) qsa_set_cm_test();
+        qsa_sel_stats(false);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
         for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;

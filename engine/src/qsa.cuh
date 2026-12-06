@@ -694,6 +694,9 @@ static __device__ __noinline__ void selc_all(const unsigned* __restrict__ key, i
 // k_idx_select_c's passes 2 and 3 over those chunks' scores alone, as one array in index order. Every score no less than L is in
 // such a chunk, so the candidates, in the same order, and the cells are k_idx_select_c's. More than QSA_QC_CAP such chunks or
 // QSA_SELC_CAP candidates: k_idx_select's passes, as there. Windows only (T <= MAXT: the maxima are kept for MAXT rows).
+// FNX_QSA_SELSTAT=1 (a count): rows past ALL, of them through selc_all, their candidates, and (SEL=2) the chunks they came from
+__device__ unsigned long long qsa_stat_d[4];
+__device__ int qsa_stat_on_d;
 constexpr int QSA_CM = 16384;      // chunk maxima a row
 constexpr int QSA_QC_CAP = 2048;   // chunks the candidates come from, at most
 
@@ -767,7 +770,9 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, CM ? 1 : 2) k_idx_select_c(co
             for (int c = c0; c < c1; ++c) q += cm[(size_t) t * QSA_CM + c] >= L;
             int nq;
             int o = selc_scan(q, sc, nq);
+            if (qsa_stat_on_d && tid == 0) atomicAdd(&qsa_stat_d[3], (unsigned long long) nq);
             if (nq > QSA_QC_CAP) {
+                if (qsa_stat_on_d && tid == 0) atomicAdd(&qsa_stat_d[0], 1ull), atomicAdd(&qsa_stat_d[1], 1ull);
                 selc_all(key, row, n_cells, t, p, card, hist, ps, cj, cj + QSA_SEL_THREADS);
                 return;
             }
@@ -798,7 +803,9 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, CM ? 1 : 2) k_idx_select_c(co
         woff = __shfl_sync(FULL, winc - w, warp);
         nc = __shfl_sync(FULL, winc, 31);
         __syncthreads();   // sc is free again
+        if (qsa_stat_on_d && tid == 0) atomicAdd(&qsa_stat_d[0], 1ull), atomicAdd(&qsa_stat_d[2], (unsigned long long) nc);
         if (nc > QSA_SELC_CAP) {
+            if (qsa_stat_on_d && tid == 0) atomicAdd(&qsa_stat_d[1], 1ull);
             selc_all(key, row, n_cells, t, p, card, hist, ps, cj, cj + QSA_SEL_THREADS);
             return;
         }
