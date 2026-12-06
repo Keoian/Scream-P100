@@ -879,9 +879,13 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     // row (K >= 1024, gate|up) takes G1 lanes, a row of one group (K <= 256: Qwen4-35B's K-quant down, a card's 256 of 512 values) one.
     // By type alone (kRowG) a Q5_K down row took 2 lanes of which one had nothing, and the gate|up launch had ~32 blocks for 56 SMs.
     // Tables (IQ types) keep their launch: these instantiations are for the table-free types
+    // FNX_ROWS_P2_G1=1: phase 2 (the experts copied in for this window) takes the same lanes as phases 0 and 1, so a copied-in
+    // expert's row adds its parts in the order a resident one's does (and FNX_CPU_EXACT's): what is lent changes no value. As
+    // before, phase 2 took FNX_ROW_G's lanes (FNX_ROWS_BT2's blocks)
+    static const bool p2_g1 = [] { const char* e = std::getenv("FNX_ROWS_P2_G1"); return e && std::atoi(e) != 0; }();
     const int g1 = rows_g1();
     if constexpr (TabU<TY>::n == 0) {
-        if (g1 && a.phase != 2) {
+        if (g1 && (a.phase != 2 || p2_g1)) {
             if (a.K <= 256) rows_launch_bt<TY, 128, 1>(a, T, njobs_cap, s);
             else if (a.K < 1024 || g1 == 4) rows_launch_bt<TY, 128, 4>(a, T, njobs_cap, s);
             else rows_launch_bt<TY, 128, 8>(a, T, njobs_cap, s);
