@@ -127,6 +127,15 @@ pages held, three interleaved rounds, tok/s:
 a short read 19 % slower): a 938,595-token chat was read at 1,094.5 tok/s (907 before) with the exact CPU path (one run). The
 LAN service runs `--max-context 1048576` since 6 Dec 10:5x UTC.
 
+**Two exact switches of 6 Dec night, in the 4-bit template** (`FNX_QSA_SEL=2`, `FNX_RING_X1=1`; served since 23:46 UTC).
+`FNX_QSA_SEL=2`: QSA's block selection reads a deep row's scores once on every SM first (k_qsa_cmax: k_idx_select_c's own first
+pass, the same bound, plus chunk maxima), and the row's block then gathers its candidates only from the chunks that can hold one;
+rows under 98,304 blocks (393k positions) run the old passes in the same launch. The same cells (a self-test on made-up rows at
+start with `FNX_QSA_SELTEST=1`). Decode windows at 917k on natural text 2-4 % faster; a real 938,595-token chat written at 80.1
+against 78.0 tok/s, the same text. `FNX_RING_X1=1` (the second machine's session): two cards' window sums in one host round trip
+instead of two, with the ring's own operands in the same order (the ring's bits). Three rounds here: the six questions 166.2
+against 164.0, fresh 146.6 / 145.4, edits 267.8 / 287.9 against 263.9 / 280.5; the same answers.
+
 **Megla's kernels of 5 Dec** (main 675afa93, merged here: a faster hc kernel, and the FNX_ROWS_W expert row kernels for the
 4-bit file's rows; the 4-bit template sets `FNX_ROWS_W=1`). On this build with the drafter, three interleaved rounds against
 the build before: the six questions 164.7 against 138.8 tok/s, fresh 145.4 against 123.7, the edits 264.5 / 280.9 against

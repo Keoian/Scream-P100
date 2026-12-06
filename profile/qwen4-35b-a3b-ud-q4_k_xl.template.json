@@ -71,7 +71,7 @@
   "FNX_PREFETCH_WANT": "2",
   "FNX_PROF": "0",
   "FNX_Q35_CONVERT": "1",
-  "FNX_QSA_SEL": "1",
+  "FNX_QSA_SEL": "2",
   "FNX_QSA_STAGE": "1",
   "FNX_QSA_TILE": "1",
   "FNX_READ_WINDOWS": "144",
@@ -82,7 +82,8 @@
   "FNX_ROWS_P2_G1": "1",
   "FNX_ROWS_W": "1",
   "FNX_SH_IN": "0",
-  "FNX_FOLD_ALL": "1"
+  "FNX_FOLD_ALL": "1",
+  "FNX_RING_X1": "1"
  },
  "host": "127.0.0.1",
  "family": "qwen4"
