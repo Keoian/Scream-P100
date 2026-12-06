@@ -168,6 +168,10 @@ public:
     int arena_pages() const { return arena_w_; }
     void arena_reclaim(double hold_s = 30.0);
     void arena_churn();   // FNX_ARENA_CHURN=1: a lend and a give-back before every window (a test)
+    // FNX_ARENA_PRELEND_FILE=<file> (a test): the number in the file is how many borrowed pages are held unused, as a deep
+    // chat's would be (their slots lent); read before every window, changed while no lane holds a borrowed page
+    void arena_prelend();
+    int prelend_ = 0;
     std::vector<int> arena_lent() const;
     // --vram-elastic (FNX_VRAM_ELASTIC=1), between requests: `VRAM <mib>` leaves every card at least mib MiB free (the
     // K/V pool's next pages lent from the experts' slots as a K/V lend would, kept out of the pool, their memory given to
@@ -301,16 +305,34 @@ private:
     // slots (the coldest first), up to arena_cap_ (the pool keeps 2 MAXT TOPK slots on every card); all 0 without one
     int arena_base_ = 0, arena_w_ = 0, arena_cap_ = 0;
     std::chrono::steady_clock::time_point arena_last_lend_{};
-    // --vram-elastic: each card's arena allocation in chunks (elastic.hpp); pages [hold_lo_, hold_hi_) of the K/V pool
+    // --vram-elastic: each card's arena allocation in chunks (elastic.hpp); the pages borrowed at tops (hold_lo_, hold_hi_]
+    // (pages [hold_lo_, hold_hi_) without FNX_ARENA_ALL, borrowed_page(t - arena_base_) for the tops t in it with it) of the K/V pool
     // lent from the slots and held for another program: not in free_pages_, their chunks given to the driver
     std::vector<std::shared_ptr<ElasticRegion>> el_;
     int hold_lo_ = 0, hold_hi_ = 0;
     void vram_take_back();
     void arena_fill(int c, cudaStream_t st);   // card c's arena pool slots from the experts' host copies, the tables (on st)
+    void arena_fill_pool(int c, int p, cudaStream_t st);
     size_t arena_slot_off(int c) const;     // where card c's arena pool slots start in its pool allocation
     void arena_set(int w);                  // the K/V pool's top to w pages: slots lent or given back on every card
-    void arena_refill(int c, int from, int to);   // card c's slots [to, from), given back, filled again (hottest missing first)
+    void arena_refill(int c, int p, int from, int to);   // card c's pool p slots [to, from), given back, filled again (hottest missing first)
     int arena_slots_for(int c, int w) const;   // the arena pool's slots card c lends for a top of w pages
+    // FNX_ARENA_ALL=1: every pool's slots are in the arena and lend, the coldest slot a byte of any pool first. The borrowed
+    // pages are then not one run: the k-th borrowed page is pool page apage_[k], and aneed_[k * EC_POOLS + p] slots of pool p
+    // are lent once k + 1 pages are borrowed (the same on every card). alog_[page]: its k, or -1 (an own page, a page under
+    // no lent slot). arena_w_ and arena_cap_ stay counts: arena_base_ + the borrowed pages
+    bool arena_all_ = false;
+    std::vector<int> apage_, aneed_, alog_;
+    size_t apool_off_[NCARD][EC_POOLS] = {};
+    void arena_plan();
+    int arena_lent_at(int c, int w, int p) const;   // pool p's slots card c lends for a top of w pages
+    int page_top(int pg) const {                    // the lowest top that still holds page pg
+        return arena_all_ && pg >= arena_base_ ? arena_base_ + alog_[(size_t) pg] + 1 : pg + 1;
+    }
+    void sort_free_pages();                         // free_pages_ with the page to take first at the back
+    int borrowed_page(int k) const { return arena_all_ ? apage_[(size_t) k] : arena_base_ + k; }   // the k-th borrowed page
+    // the byte runs of card c's pages borrowed at steps [k0, k1) (one run without FNX_ARENA_ALL, a run a pool with it)
+    std::vector<std::pair<size_t, size_t>> borrowed_runs(int c, int k0, int k1) const;
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
     void release_pages();

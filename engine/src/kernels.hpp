@@ -348,7 +348,7 @@ void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache&
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);
 // FNX_ARENA: the arena pool's first `to` slots lent where `from` were (from < to: slots [from, to) lent, their experts
 // pointed back at RAM; from > to: slots [to, from) given back empty); the pool's lent count and hand follow
-void arena_slots(const ExpertCache& ec, int from, int to, void* st);
+void arena_slots(const ExpertCache& ec, int p, int from, int to, void* st);   // pool p (the arena pool; any with FNX_ARENA_ALL)
 // part rows of N from silu(gate) * up of the gu rows
 void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st);
 // GP100: the decode window's routed experts, a lane per row (p100_moe_rows.cuh); x: FP16 rows

@@ -217,7 +217,7 @@ void Engine::release_pages() {
     LaneHost& L = lanes_[(size_t) cur_];
     for (int p : L.pages) free_pages_.push_back(p);
     L.pages.clear();
-    std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+    sort_free_pages();
 }
 
 void Engine::use_lane(int i) {
@@ -692,7 +692,7 @@ void Engine::load_state(const SeqState& s) {
     if (L.pages.size() > keep) {
         free_pages_.insert(free_pages_.end(), L.pages.begin() + (long) keep, L.pages.end());
         L.pages.resize(keep);
-        std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+        sort_free_pages();
     }
 }
 
@@ -955,6 +955,7 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
     if (T < 1 || T > MAXT) throw std::runtime_error("window: 1..MAXT tokens");
     if (pos_ + T > max_ctx_) throw std::runtime_error("window: context full");
     arena_churn();
+    arena_prelend();
     vram_churn();
     ensure_pages(pos_ + T);
 #if FNX_Q35
@@ -1084,6 +1085,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             if (lanes[q] == lanes[r]) throw std::runtime_error("step: a lane twice in one window");
     }
     arena_churn();
+    arena_prelend();
     vram_churn();
     const auto t0 = std::chrono::steady_clock::now();
     // the current lane's scalars to its slot, so every lane reads from lanes_
@@ -1272,6 +1274,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             if (lanes[q] == lanes[i]) throw std::runtime_error("verify_rows: a lane twice in one window");
     }
     arena_churn();
+    arena_prelend();
     vram_churn();
     const auto t0 = std::chrono::steady_clock::now();
     // the current lane's scalars to its slot, so every lane reads from lanes_

@@ -2016,8 +2016,8 @@ void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache&
 namespace {
 // the arena pool's slots [from, to) lent (their experts to RAM, the slots empty and ref 3), or [to, from) given back
 // (empty, ref 0: the first misses take them); then lent[p] = to and the hand past the lent ones
-__global__ void k_arena_slots(ExpertCache ec, int from, int to) {
-    const int p = ec.arena_pool, s0 = ec.s0[p];
+__global__ void k_arena_slots(ExpertCache ec, int p, int from, int to) {
+    const int s0 = ec.s0[p];
     const bool lend = to > from;
     for (int i = (lend ? from : to) + blockIdx.x * blockDim.x + threadIdx.x; i < (lend ? to : from); i += gridDim.x * blockDim.x) {
         const int s = s0 + i;
@@ -2035,11 +2035,11 @@ __global__ void k_arena_slots(ExpertCache ec, int from, int to) {
     }
 }
 }  // namespace
-void arena_slots(const ExpertCache& ec, int from, int to, void* st) {
-    if (ec.arena_pool < 0 || from < 0 || to < 0 || from > ec.n[ec.arena_pool] || to > ec.n[ec.arena_pool])
+void arena_slots(const ExpertCache& ec, int p, int from, int to, void* st) {
+    if (ec.arena_pool < 0 || p < 0 || p >= ec.n_pools || (p != ec.arena_pool && !ec.arena_all) || from < 0 || to < 0 || from > ec.n[p] || to > ec.n[p])
         throw std::runtime_error("arena_slots: slots out of range");
     if (from == to) return;
-    k_arena_slots<<<64, 256, 0, (cudaStream_t) st>>>(ec, from, to);
+    k_arena_slots<<<64, 256, 0, (cudaStream_t) st>>>(ec, p, from, to);
     ck_launch("arena_slots");
 }
 void route_trace(const int* topi, int n, int layer, unsigned* trace, unsigned long long* len, unsigned long long cap, void* st) {

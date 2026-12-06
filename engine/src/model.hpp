@@ -145,7 +145,11 @@ struct ExpertCache {
     // its memory the engine's (the arena: K/V pages, then these slots); a pool's first lent[p] slots are lent (empty,
     // ref 3, skipped by CLOCK). -1: no arena
     int arena_pool = -1;
-    int arena_full = 0;                  // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
+    unsigned char arena_full = 0;        // every expert in a slot at the start (no FNX_EXPERT_RAM_GIB): nothing lent, nothing out
+    // FNX_ARENA_ALL=1: every pool lends, not the largest alone: all of them coldest first and in the engine's arena
+    // (K/V pages, the arena pool's slots, then the other pools'), each with its own lent[p]. Two bytes where arena_full's int
+    // was, so CardW keeps its size (the holder's check)
+    unsigned char arena_all = 0;
     int* lent = nullptr;                 // [EC_POOLS]
     // FNX_PF_REFILL: the prompt path's slots come back full after a read (Engine::pf_refill_start). fill: [p] how many of pool p's last
     // slots the windows take (the host's figure, the same on every card), [EC_POOLS + p] how many they took, [2 * EC_POOLS + p] how many
