@@ -280,11 +280,8 @@ __global__ void __launch_bounds__(256) k_idx_score_a(const float* __restrict__ q
 // a key) over the 128 dims in the order k_idx_score and idx_score_tile run it (dims in pairs, fmaf(qx, kx, fmaf(qy, ky, d)), the
 // query read by every lane at once), then the heads meet in shared memory and the first head's warps sum relu(d) * w in head order
 // as those kernels do. So every score is the same bits as theirs; a tile of up to RMAX rows a pass. Rows past RMAX in further passes.
-// PF (FNX_QSA_STAGE=2, 6 Dec 2026): the next tile's keys loaded into registers while this tile is scored (each thread's 4 uint4),
-// stored once the block has finished with the shared tile: the loads' latency hidden behind the dots. The same keys in the same
-// dots: the same bits.
 constexpr int QS_K = 64, QS_LD = QSA_DIM / 8 + 1;   // a staged key: 16 uint4 and one of padding (the lanes' keys 68 words apart)
-template <int RMAX, bool PF = false>
+template <int RMAX>
 __global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
                                                      float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
     __shared__ uint4 sk[QS_K * QS_LD];
@@ -300,33 +297,13 @@ __global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q
         __syncthreads();
         for (int k = tid; k < RMAX * QSA_HEADS * QSA_DIM; k += blockDim.x)
             qs[k] = k < rows * QSA_HEADS * QSA_DIM ? q[(size_t) t0 * QSA_HEADS * QSA_DIM + k] : 0.f;
-        constexpr int NLD = QS_K * (QSA_DIM / 8) / 256;   // 4 uint4 a thread
-        uint4 nx[NLD];
-        const int stride = gridDim.x * QS_K;
-        auto load = [&](int jb) {
-#pragma unroll
-            for (int m = 0; m < NLD; ++m) {
-                const int i = tid + m * 256, kk = i >> 4, c = i & 15;
-                nx[m] = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(jb + kk, nvm - 1)))[c];
-            }
-        };
-        if (PF && (int) blockIdx.x * QS_K < nvm) load(blockIdx.x * QS_K);
-        for (int j0 = blockIdx.x * QS_K; j0 < nvm; j0 += stride) {
+        for (int j0 = blockIdx.x * QS_K; j0 < nvm; j0 += gridDim.x * QS_K) {
             __syncthreads();
-            if constexpr (PF) {
 #pragma unroll
-                for (int m = 0; m < NLD; ++m) {
-                    const int i = tid + m * 256;
-                    sk[(i >> 4) * QS_LD + (i & 15)] = nx[m];
-                }
-                if (j0 + stride < nvm) load(j0 + stride);   // in flight through this tile's dots
-            } else {
-#pragma unroll
-                for (int m = 0; m < NLD; ++m) {
-                    const int i = tid + m * 256, kk = i >> 4, c = i & 15;
-                    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(j0 + kk, nvm - 1)));
-                    sk[kk * QS_LD + c] = kr[c];
-                }
+            for (int m = 0; m < QS_K * (QSA_DIM / 8) / 256; ++m) {   // 4 uint4 a thread
+                const int i = tid + m * 256, kk = i >> 4, c = i & 15;
+                const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(j0 + kk, nvm - 1)));
+                sk[kk * QS_LD + c] = kr[c];
             }
             __syncthreads();
             float d[RMAX];
