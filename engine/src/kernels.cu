@@ -1609,7 +1609,13 @@ static bool qsa_score_tiles(const float* q, const __half* pl, const KvPages& g, 
     if (!on) return false;
     // FNX_QSA_STAGE (qsa_stage_patch.py): up to 4 rows with the keys staged in shared memory (k_idx_score_s: the same scores bit for
     // bit; 29 Nov at 262k T 2-4 0.125-0.147 -> 0.071-0.096 ms a layer), 5 rows and more on k_idx_score_a
-    static const bool stage = env_int("FNX_QSA_STAGE", 0) != 0;
+    // FNX_QSA_STAGE=2 (6 Dec 2026): the same with the next tile's keys loaded while this one is scored (k_idx_score_s<.., true>)
+    static const int stage = (int) env_int("FNX_QSA_STAGE", 0);
+    if (stage == 2 && T <= 4) {
+        if (T <= 2) k_idx_score_s<2, true><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+        else k_idx_score_s<4, true><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
+        return true;
+    }
     if (stage && T <= 4) {
         if (T <= 2) k_idx_score_s<2><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);
         else k_idx_score_s<4><<<512, 256, 0, s>>>(q, pl, g, scores, max_pools, pos0, T);

@@ -280,8 +280,11 @@ __global__ void __launch_bounds__(256) k_idx_score_a(const float* __restrict__ q
 // a key) over the 128 dims in the order k_idx_score and idx_score_tile run it (dims in pairs, fmaf(qx, kx, fmaf(qy, ky, d)), the
 // query read by every lane at once), then the heads meet in shared memory and the first head's warps sum relu(d) * w in head order
 // as those kernels do. So every score is the same bits as theirs; a tile of up to RMAX rows a pass. Rows past RMAX in further passes.
+// PF (FNX_QSA_STAGE=2, 6 Dec 2026): the next tile's keys loaded into registers while this tile is scored (each thread's 4 uint4),
+// stored once the block has finished with the shared tile: the loads' latency hidden behind the dots. The same keys in the same
+// dots: the same bits.
 constexpr int QS_K = 64, QS_LD = QSA_DIM / 8 + 1;   // a staged key: 16 uint4 and one of padding (the lanes' keys 68 words apart)
-template <int RMAX>
+template <int RMAX, bool PF = false>
 __global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q, const __half* __restrict__ pooled, KvPages g,
                                                      float* __restrict__ scores, int max_pools, const int* pos0p, int T) {
     __shared__ uint4 sk[QS_K * QS_LD];
@@ -297,13 +300,33 @@ __global__ void __launch_bounds__(256) k_idx_score_s(const float* __restrict__ q
         __syncthreads();
         for (int k = tid; k < RMAX * QSA_HEADS * QSA_DIM; k += blockDim.x)
             qs[k] = k < rows * QSA_HEADS * QSA_DIM ? q[(size_t) t0 * QSA_HEADS * QSA_DIM + k] : 0.f;
-        for (int j0 = blockIdx.x * QS_K; j0 < nvm; j0 += gridDim.x * QS_K) {
-            __syncthreads();
+        constexpr int NLD = QS_K * (QSA_DIM / 8) / 256;   // 4 uint4 a thread
+        uint4 nx[NLD];
+        const int stride = gridDim.x * QS_K;
+        auto load = [&](int jb) {
 #pragma unroll
-            for (int m = 0; m < QS_K * (QSA_DIM / 8) / 256; ++m) {   // 4 uint4 a thread
+            for (int m = 0; m < NLD; ++m) {
                 const int i = tid + m * 256, kk = i >> 4, c = i & 15;
-                const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(j0 + kk, nvm - 1)));
-                sk[kk * QS_LD + c] = kr[c];
+                nx[m] = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(jb + kk, nvm - 1)))[c];
+            }
+        };
+        if (PF && (int) blockIdx.x * QS_K < nvm) load(blockIdx.x * QS_K);
+        for (int j0 = blockIdx.x * QS_K; j0 < nvm; j0 += stride) {
+            __syncthreads();
+            if constexpr (PF) {
+#pragma unroll
+                for (int m = 0; m < NLD; ++m) {
+                    const int i = tid + m * 256;
+                    sk[(i >> 4) * QS_LD + (i & 15)] = nx[m];
+                }
+                if (j0 + stride < nvm) load(j0 + stride);   // in flight through this tile's dots
+            } else {
+#pragma unroll
+                for (int m = 0; m < NLD; ++m) {
+                    const int i = tid + m * 256, kk = i >> 4, c = i & 15;
+                    const uint4* kr = reinterpret_cast<const uint4*>(pooled + kvp_block(g, min(j0 + kk, nvm - 1)));
+                    sk[kk * QS_LD + c] = kr[c];
+                }
             }
             __syncthreads();
             float d[RMAX];
@@ -704,6 +727,9 @@ constexpr int QSA_QC_CAP = QSA_SELC_CAP;   // chunks the candidates come from, a
 // scores tid, tid + 1024, ...), kept at 0 between launches (the row's block reads them and puts 0 back)
 constexpr int QSA_CMW = QSA_CM + QSA_SEL_THREADS;
 constexpr int QSA_CMB = 64;   // k_qsa_cmax's blocks a row
+// rows of at least this many blocks take the chunks (w102 on natural text: 3-4 % faster windows at 917k, level at 262k); shorter
+// rows run k_idx_select_c's own passes in the same launch
+constexpr int QSA_CM_MIN = 98304;
 // the chunks' size: a power of two (a warp's lanes hold whole chunks), at most 32, so that a row's chunks fit QSA_CM
 __host__ __device__ __forceinline__ int qsa_cs(int nv) {
     int c = 1;
@@ -713,7 +739,7 @@ __host__ __device__ __forceinline__ int qsa_cs(int nv) {
 __global__ void __launch_bounds__(QSA_SEL_THREADS) k_qsa_cmax(const float* __restrict__ scores, unsigned* __restrict__ cm, int max_pools,
                                                              const int* pos0p) {
     const int t = blockIdx.y, p = *pos0p + t, nv = (p + 1) / QSA_POOL;
-    if (nv <= 2048) return;   // k_idx_select_c<2048>: every score a candidate
+    if (nv < QSA_CM_MIN) return;   // k_idx_select_c's own passes there
     const int tid = int(threadIdx.x), nr = (nv + QSA_SEL_THREADS - 1) / QSA_SEL_THREADS;   // the row's lines of 1024 scores
     const int r0 = int(blockIdx.x) * nr / QSA_CMB, r1 = (int(blockIdx.x) + 1) * nr / QSA_CMB;
     if (r0 >= r1) return;
@@ -755,13 +781,13 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, CM ? 1 : 2) k_idx_select_c(co
     int woff = w0, nc = nv;
     // FNX_QSA_SEL=2 (CM): passes 2 and 3 over the chunks no less than L, as one array v = 0 .. Q - 1 (cs scores a chunk)
     __shared__ int qc[CM ? QSA_QC_CAP : 1];
-    const bool virt = CM && nv > ALL;
+    const bool virt = CM && nv > ALL && nv >= QSA_CM_MIN;
     const int cs = qsa_cs(nv);
     int Q = nv, ww0 = w0, ww1 = w1;
     if (nv > ALL) {
         unsigned m = 0;   // 1: the largest of the thread's scores (tid, tid + 1024, ...); none: 0, which bounds nothing wrongly
         int c0 = 0, c1 = 0;
-        if constexpr (CM) {   // ... as k_qsa_cmax took it on the whole card (the same bits: a largest), put back to 0 for the next launch
+        if (virt) {   // ... as k_qsa_cmax took it on the whole card (the same bits: a largest), put back to 0 for the next launch
             unsigned* mc = cm + (size_t) t * QSA_CMW + QSA_CM + tid;
             m = *mc;
             *mc = 0u;
@@ -784,7 +810,7 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, CM ? 1 : 2) k_idx_select_c(co
         L = sw[lane];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) L = min(L, __shfl_xor_sync(FULL, L, o));
-        if constexpr (CM) {   // the chunks no less than L, in order
+        if (virt) {   // the chunks no less than L, in order
             int q = 0;
             for (int c = c0; c < c1; ++c) q += cm[(size_t) t * QSA_CMW + c] >= L;
             int nq;
