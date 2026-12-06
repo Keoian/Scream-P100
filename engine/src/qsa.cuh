@@ -698,7 +698,7 @@ static __device__ __noinline__ void selc_all(const unsigned* __restrict__ key, i
 __device__ unsigned long long qsa_stat_d[4];
 __device__ int qsa_stat_on_d;
 constexpr int QSA_CM = 16384;      // chunk maxima a row
-constexpr int QSA_QC_CAP = 2048;   // chunks the candidates come from, at most
+constexpr int QSA_QC_CAP = QSA_SELC_CAP;   // chunks the candidates come from, at most (no more than the candidates: no more fallbacks than SEL=1)
 
 __global__ void __launch_bounds__(256) k_qsa_cmax(const float* __restrict__ scores, unsigned* __restrict__ cm, int max_pools, const int* pos0p) {
     const int t = blockIdx.y, p = *pos0p + t, nv = (p + 1) / QSA_POOL;
