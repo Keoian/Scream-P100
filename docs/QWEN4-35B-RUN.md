@@ -103,6 +103,13 @@ Against llama.cpp on the CPU over 4,995 positions (the same GGUF): top-1 91.75 %
 measure here: our earlier port moved from 0.055 to 0.065 between two and four lanes a gate/up row, the same values in
 another order.
 
+**Megla's kernels of 5 Dec** (main 675afa93, merged here: a faster hc kernel, and the FNX_ROWS_W expert row kernels for the
+4-bit file's rows; the 4-bit template sets `FNX_ROWS_W=1`). On this build with the drafter, three interleaved rounds against
+the build before: the six questions 164.7 against 138.8 tok/s, fresh 145.4 against 123.7, the edits 264.5 / 280.9 against
+223.4 / 238.6, the answer after the 38k read 131.7 against 115.7, the read level; the yardstick byte for byte the same.
+The tables above are from before them. `FNX_ROWS_W`'s down kernels step aside for a launch that carries the CPU's rows
+(`FNX_CPU_TAKE1=3`).
+
 **The 4-bit profile converts three tables at load** (`FNX_Q35_CONVERT=1`, in its template since 5 Dec): the output head
 (Q6_K), the token embedding (IQ4_NL) and the n-gram projections (BF16) go to Q8_0, as Megla's main does, instead of being
 used as the file stores them (the engine's default here, and what the tables above were measured with). On this build with
