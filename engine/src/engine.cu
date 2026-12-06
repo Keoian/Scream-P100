@@ -623,7 +623,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 }
         }
         if (arena_all_) {
-            if (vram_elastic()) throw std::runtime_error("FNX_ARENA_ALL: not with --vram-elastic (its held pages are one run of the arena pool's)");
             if (pf_lend_) throw std::runtime_error("FNX_ARENA_ALL: not with FNX_PF_LEND");
             arena_plan();
         }
@@ -1159,6 +1158,21 @@ void Engine::arena_plan() {
     std::fprintf(stderr, "fnx: FNX_ARENA_ALL: %zu pages to borrow from the pools' slots (%s)\n", apage_.size(), per.c_str());
 }
 
+std::vector<std::pair<size_t, size_t>> Engine::borrowed_runs(int c, int k0, int k1) const {
+    const size_t page = kvp_page(c) * sizeof(uint16_t);
+    std::vector<int> pg;
+    for (int k = k0; k < k1; ++k) pg.push_back(borrowed_page(k));
+    std::sort(pg.begin(), pg.end());
+    std::vector<std::pair<size_t, size_t>> runs;
+    for (size_t i = 0; i < pg.size();) {
+        size_t j = i + 1;
+        while (j < pg.size() && pg[j] == pg[j - 1] + 1) ++j;
+        runs.emplace_back((size_t) pg[i] * page, (size_t) (pg[j - 1] + 1) * page);
+        i = j;
+    }
+    return runs;
+}
+
 void Engine::sort_free_pages() {
     if (!arena_all_) {
         std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
@@ -1326,7 +1340,7 @@ void Engine::vram_take_back() {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         el_[(size_t) c]->take();
     }
-    for (int pg = hold_lo_; pg < hold_hi_; ++pg) free_pages_.push_back(pg);
+    for (int t = hold_lo_; t < hold_hi_; ++t) free_pages_.push_back(borrowed_page(t - arena_base_));
     sort_free_pages();
     hold_lo_ = hold_hi_ = 0;
     int top = arena_base_;
@@ -1353,6 +1367,26 @@ std::string Engine::vram(long mib) {
             const size_t page = kvp_page(c) * sizeof(uint16_t), bytes = ((size_t) short_mib << 20) + 3 * el_[(size_t) c]->chunk;
             want = std::max(want, (int) ((bytes + page - 1) / page));
         }
+        // FNX_ARENA_ALL: the pages a step frees lie in up to a run a pool, and every run keeps its partly covered chunks:
+        // more pages, a chunk's worth at a time, until each card gives back its shortfall
+        if (want > 0 && arena_all_) {
+            for (;;) {
+                bool enough = true;
+                for (int c = 0; c < NCARD && enough; ++c) {
+                    const long short_mib = mib - fr[(size_t) c];
+                    if (short_mib <= 0) continue;
+                    const size_t ch = el_[(size_t) c]->chunk;
+                    size_t got = 0;
+                    for (const auto& r : borrowed_runs(c, arena_w_ - arena_base_, std::min(arena_cap_, arena_w_ + want) - arena_base_)) {
+                        const size_t a = (r.first + ch - 1) / ch, b = r.second / ch;
+                        if (b > a) got += (b - a) * ch;
+                    }
+                    enough = got >= ((size_t) short_mib << 20);
+                }
+                if (enough || arena_w_ + want >= arena_cap_) break;
+                want += std::max(1, (int) (el_[0]->chunk / (kvp_page(0) * sizeof(uint16_t))));
+            }
+        }
         if (want > 0) {
             if (arena_w_ + want > arena_cap_) {
                 const long can = (long) (((size_t) (arena_cap_ - arena_w_) * kvp_page(0) * sizeof(uint16_t)) >> 20);
@@ -1361,25 +1395,28 @@ std::string Engine::vram(long mib) {
             }
             const int lo = arena_w_;
             arena_set(lo + want);   // the slots' experts to RAM, as for K/V; the cards idle
-            free_pages_.erase(std::remove_if(free_pages_.begin(), free_pages_.end(), [&](int pg) { return pg >= lo && pg < lo + want; }),
+            free_pages_.erase(std::remove_if(free_pages_.begin(), free_pages_.end(),
+                                             [&](int pg) { return page_top(pg) > lo && page_top(pg) <= lo + want; }),
                               free_pages_.end());
             hold_lo_ = lo;
             hold_hi_ = lo + want;
             for (int c = 0; c < NCARD; ++c) {
                 ck(cudaSetDevice(cb_[c]->dev), "set");
                 ck(cudaDeviceSynchronize(), "VRAM: card idle");
-                const size_t page = kvp_page(c) * sizeof(uint16_t);
-                el_[(size_t) c]->give((size_t) hold_lo_ * page, (size_t) hold_hi_ * page);
+                for (const auto& r : borrowed_runs(c, hold_lo_ - arena_base_, hold_hi_ - arena_base_)) el_[(size_t) c]->give(r.first, r.second);
             }
         }
     }
     fr = free_vram_mib();
     const ExpertCache& ec = m_.cards[0].ec;
-    const int ap = ec.arena_pool, lent = arena_slots_for(0, arena_w_);
-    long slots_full = 0;
-    size_t full = 0;
-    for (int p = 0; p < ec.n_pools; ++p) slots_full += ec.n[p], full += (size_t) ec.n[p] * ec.slot_bytes[p];
-    const size_t now_b = full - (size_t) lent * ec.slot_bytes[ap];
+    long slots_full = 0, lent = 0;
+    size_t full = 0, lent_b = 0;
+    for (int p = 0; p < ec.n_pools; ++p) {
+        const int lp = arena_lent_at(0, arena_w_, p);
+        slots_full += ec.n[p], full += (size_t) ec.n[p] * ec.slot_bytes[p];
+        lent += lp, lent_b += (size_t) lp * ec.slot_bytes[p];
+    }
+    const size_t now_b = full - lent_b;
     std::string per;
     for (const long v : fr) per += (per.empty() ? "" : "/") + std::to_string(v);
     const long held = (long) (el_[0]->given() >> 20);

@@ -305,7 +305,8 @@ private:
     // slots (the coldest first), up to arena_cap_ (the pool keeps 2 MAXT TOPK slots on every card); all 0 without one
     int arena_base_ = 0, arena_w_ = 0, arena_cap_ = 0;
     std::chrono::steady_clock::time_point arena_last_lend_{};
-    // --vram-elastic: each card's arena allocation in chunks (elastic.hpp); pages [hold_lo_, hold_hi_) of the K/V pool
+    // --vram-elastic: each card's arena allocation in chunks (elastic.hpp); the pages borrowed at tops (hold_lo_, hold_hi_]
+    // (pages [hold_lo_, hold_hi_) without FNX_ARENA_ALL, borrowed_page(t - arena_base_) for the tops t in it with it) of the K/V pool
     // lent from the slots and held for another program: not in free_pages_, their chunks given to the driver
     std::vector<std::shared_ptr<ElasticRegion>> el_;
     int hold_lo_ = 0, hold_hi_ = 0;
@@ -335,6 +336,9 @@ private:
         return arena_all_ && pg >= arena_base_ ? arena_base_ + alog_[(size_t) pg] + 1 : pg + 1;
     }
     void sort_free_pages();                         // free_pages_ with the page to take first at the back
+    int borrowed_page(int k) const { return arena_all_ ? apage_[(size_t) k] : arena_base_ + k; }   // the k-th borrowed page
+    // the byte runs of card c's pages borrowed at steps [k0, k1) (one run without FNX_ARENA_ALL, a run a pool with it)
+    std::vector<std::pair<size_t, size_t>> borrowed_runs(int c, int k0, int k1) const;
     void ensure_pages(int n_pos);   // the current lane's pages cover positions 0 .. n_pos - 1
     void ensure_pages_of(int lane, int n_pos);
     void release_pages();
