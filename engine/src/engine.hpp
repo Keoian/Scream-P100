@@ -322,12 +322,6 @@ private:
     // are lent once k + 1 pages are borrowed (the same on every card). alog_[page]: its k, or -1 (an own page, a page under
     // no lent slot). arena_w_ and arena_cap_ stay counts: arena_base_ + the borrowed pages
     bool arena_all_ = false;
-    // FNX_LIVE_POOLS=1: a layer whose pool lends nothing has every expert in a slot (an arena with every expert on the cards
-    // at the start), so its windows take the path of a model with nothing in RAM: no plan, no copies, no CPU hand-off.
-    // As before, one lent slot anywhere made every layer's window take the other path
-    bool live_pools_ = false;
-    bool layer_live(int l) const;
-    int live_mask() const;   // bit p: pool p lends (0 without the switch)
     std::vector<int> apage_, aneed_, alog_;
     size_t apool_off_[NCARD][EC_POOLS] = {};
     void arena_plan();

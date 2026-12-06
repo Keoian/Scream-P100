@@ -604,8 +604,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         arena_base_ = arena_w_ = n_pages;
         arena_cap_ = INT32_MAX;
         arena_all_ = m.cards[0].ec.arena_all != 0;
-        live_pools_ = env_flag("FNX_LIVE_POOLS");
-        if (live_pools_) std::fprintf(stderr, "fnx: FNX_LIVE_POOLS: a layer whose pool lends nothing takes the path of a model with nothing in RAM\n");
         for (int c = 0; c < NCARD; ++c) {
             const ExpertCache& ec = m.cards[c].ec;
             const int p = ec.arena_pool, keep = 2 * MAXT * TOPK + pf_tail_[c][p];
@@ -1077,19 +1075,6 @@ int Engine::arena_slots_for(int c, int w) const {
     return (int) ((need + sb - 1) / sb);
 }
 
-bool Engine::layer_live(int l) const {
-    const ExpertCache& ec = m_.cards[0].ec;
-    if (!live_pools_ || !arena_cap_ || !ec.arena_full || pf_lend_) return true;
-    return arena_lent_at(0, arena_w_, ec.pool_of[l]) > 0;
-}
-int Engine::live_mask() const {
-    if (!live_pools_ || !arena_cap_) return 0;
-    const ExpertCache& ec = m_.cards[0].ec;
-    int mask = 0;
-    for (int p = 0; p < ec.n_pools; ++p) mask |= (arena_lent_at(0, arena_w_, p) > 0) << p;
-    return mask;
-}
-
 int Engine::arena_lent_at(int c, int w, int p) const {
     const ExpertCache& ec = m_.cards[c].ec;
     if (!arena_all_) return p == ec.arena_pool ? arena_slots_for(c, w) : 0;
@@ -1130,15 +1115,11 @@ void Engine::arena_plan() {
     }
     apage_.clear(), aneed_.clear();
     alog_.assign(end / page + 2, -1);
-    // FNX_ARENA_ALL_AFTER=n: the other pools join once the arena pool has lent n slots (with FNX_LIVE_POOLS a pool that lends
-    // nothing costs its layers no hand-off, so the first slots are better taken from one pool)
-    const int ap = ec.arena_pool, after = (int) env_int("FNX_ARENA_ALL_AFTER", 0), ap_most = ec.n[ap] - 2 * MAXT * TOPK - pf_tail_[0][ap];
     for (;;) {
         int best = -1;
         double bs = 0.0;
         for (int p = 0; p < ec.n_pools; ++p) {
             if (lent[p] >= ec.n[p] - 2 * MAXT * TOPK - pf_tail_[0][p]) continue;
-            if (p != ap && lent[ap] < std::min(after, ap_most)) continue;
             const int o = w0.ec_owner0[(size_t) (ec.s0[p] + lent[p])];
             const double s = o >= 0 ? m_.score[(size_t) o] : 0.0;
             if (best < 0 || s < bs) best = p, bs = s;
@@ -1516,7 +1497,7 @@ std::vector<unsigned> Engine::route_trace(size_t from) const {
 std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
     std::vector<int> k(lanes);
     for (int l : lanes) k.push_back(cb_[0]->lanes[(size_t) l].mrope != nullptr);
-    k.push_back(cache_live() ? 1 + 2 * live_mask() : 0);   // FNX_LIVE_POOLS: the pools that lend decide each layer's path
+    k.push_back(cache_live());
     k.push_back(noc_gen());   // FNX_NOC_FILE: a new mode, new graphs
     return k;
 }
@@ -1975,7 +1956,7 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     const int lyr = (int) (&L - w.L.data());
     // experts in RAM: the router's last block plans this window's slots (the prefetch probe scores the picks against
     // the slots as they were, so with it the plan runs after, in moe_cache)
-    const bool live = cache_live() && lyr >= 0 && lyr < NL && layer_live(lyr);
+    const bool live = cache_live() && lyr >= 0 && lyr < NL;
     const bool plan_in_router = live && !b.probe_cnt;
     // FNX_OVER_MIN_T: a two-token window has few misses and loses more than it gains; a wide one (an edit) has long copies
     static const int over_min_t = (int) env_int("FNX_OVER_MIN_T", 3);
