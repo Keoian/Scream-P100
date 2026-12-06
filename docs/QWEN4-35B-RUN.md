@@ -103,6 +103,30 @@ Against llama.cpp on the CPU over 4,995 positions (the same GGUF): top-1 91.75 %
 measure here: our earlier port moved from 0.055 to 0.065 between two and four lanes a gate/up row, the same values in
 another order.
 
+**Every expert pool lends to a long conversation, and what is lent changes no value** (6 Dec; the 4-bit template sets
+`FNX_ARENA_ALL=1`, `FNX_ROWS_P2_G1=1` and `FNX_CPU_EXPERTS=0`). UD-Q4_K_XL's experts sit in three pools by size (layers
+0-15, 16-23, 24-39) and a long conversation's K/V pages borrowed the slots of the largest only. `FNX_ARENA_ALL=1` puts all
+three in the arena and lends the coldest slot a byte of any pool next (with `--vram-elastic` the picture reader's pages are
+given back a run a pool). `FNX_ROWS_P2_G1=1` runs the experts copied in for a window (phase 2) on the lanes of phases 0 and 1,
+so a copied-in expert gives a resident one's bits; `FNX_CPU_EXACT` (now for Qwen4's Q5_K and Q6_K half-block down rows, and
+gate|up lanes as `FNX_ROWS_G1` gives them: the second machine's commit) does the same for the CPU path. With either, the
+yardstick is byte-identical with 1,500 or 3,000 borrowed pages held, the six test answers are the same with the reader's
+memory or 3,000 pages held, and a 690,970-token chat gets the same answer with one pool lending or all three. Copying the
+lent experts in beats computing them on the CPU exactly here, so the profile turns the CPU path off. Writing with borrowed
+pages held, three interleaved rounds, tok/s:
+
+| held (a chat about) | one pool, the CPU path (before) | every pool, copies, phase 2's lanes |
+|---|---:|---:|
+| nothing | 170.1 | 169.1 |
+| the reader's 1,623 MiB | 151.8 | 152.0 |
+| 1,300 pages (400k tokens) | 153.0 | 154.2 |
+| 2,600 (650k) | 135.1 | **139.7** |
+| 3,200 (760k) | 120.9 | **131.3** |
+
+**1M with the 4,096-row chunks:** the K/V pool's reach is 1,621,440 positions (1,048,576 needed 1,024-row chunks before,
+a short read 19 % slower): a 938,595-token chat was read at 1,094.5 tok/s (907 before) with the exact CPU path (one run). The
+LAN service runs `--max-context 1048576` since 6 Dec 10:5x UTC.
+
 **Megla's kernels of 5 Dec** (main 675afa93, merged here: a faster hc kernel, and the FNX_ROWS_W expert row kernels for the
 4-bit file's rows; the 4-bit template sets `FNX_ROWS_W=1`). On this build with the drafter, three interleaved rounds against
 the build before: the six questions 164.7 against 138.8 tok/s, fresh 145.4 against 123.7, the edits 264.5 / 280.9 against
