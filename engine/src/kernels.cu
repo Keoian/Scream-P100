@@ -1516,7 +1516,7 @@ void qsa_sel_stats(bool print) {
     std::fprintf(stderr, "fnx: FNX_QSA_SELSTAT card %d: %llu rows past 2048 blocks, %llu through the full passes, %.0f candidates a row, %.0f chunks a row (SEL=2)\n",
                  qsa_cm_dev(), v[0], v[1], v[0] ? (double) v[2] / (double) v[0] : 0.0, v[0] ? (double) v[3] / (double) v[0] : 0.0);
 }
-int qsa_cm_words() { return QSA_CM; }
+int qsa_cm_words() { return QSA_CMW; }
 
 // FNX_QSA_SELTEST=1 (a check, at the engine's start on each card): FNX_QSA_SEL=2's cells against FNX_QSA_SEL=1's on rows of made-up
 // scores (uniform; eight levels, so ties; mostly zeros; high ones bunched in one stretch; rising) at lengths 2,049 .. 262,143
@@ -1547,7 +1547,8 @@ static int qsa_sel_selftest() {
     chk(cudaMalloc(&c2, (size_t) MAXT * QSA_MAXSEL * sizeof(int)));
     chk(cudaMalloc(&n1, MAXT * sizeof(int)));
     chk(cudaMalloc(&n2, MAXT * sizeof(int)));
-    chk(cudaMalloc(&cm, (size_t) MAXT * QSA_CM * sizeof(unsigned)));
+    chk(cudaMalloc(&cm, (size_t) MAXT * QSA_CMW * sizeof(unsigned)));
+    chk(cudaMemset(cm, 0, (size_t) MAXT * QSA_CMW * sizeof(unsigned)));
     const int nvs[] = {2049, 2600, 4097, 9001, 32768, 65537, 100003, 229376, 262143 - MAXT};
     const int Ts[] = {1, 4, 16};
     std::vector<int> h1((size_t) MAXT * QSA_MAXSEL), h2((size_t) MAXT * QSA_MAXSEL), hn1(MAXT), hn2(MAXT);
@@ -1561,7 +1562,7 @@ static int qsa_sel_selftest() {
                     chk(cudaMemcpy(pos, &p0, sizeof(int), cudaMemcpyHostToDevice));
                     k_qsa_test_fill<<<dim3(256, T), 256>>>(sc, MP, T, p0, kind, seed += 7919);
                     k_idx_select_c<2048><<<T, QSA_SEL_THREADS>>>(sc, c1, n1, MP, pos, card);
-                    k_qsa_cmax<<<dim3(QSA_CM / 64, T), 256>>>(sc, cm, MP, pos);
+                    k_qsa_cmax<<<dim3(QSA_CMB, T), QSA_SEL_THREADS>>>(sc, cm, MP, pos);
                     k_idx_select_c<2048, true><<<T, QSA_SEL_THREADS>>>(sc, c2, n2, MP, pos, card, cm);
                     chk(cudaDeviceSynchronize());
                     chk(cudaMemcpy(hn1.data(), n1, T * sizeof(int), cudaMemcpyDeviceToHost));
@@ -1589,7 +1590,7 @@ static void qsa_select_rows(const float* scores, int* cells, int* n_cells, int m
     static const int sel = (int) env_int("FNX_QSA_SEL", 0);
     if (sel == 2 && T <= MAXT) {   // a window's rows (a prompt's groups of more rows: as FNX_QSA_SEL=1)
         if (unsigned* cm = qsa_cm_[qsa_cm_dev()]) {
-            k_qsa_cmax<<<dim3(QSA_CM / 64, T), 256, 0, s>>>(scores, cm, max_pools, pos0);
+            k_qsa_cmax<<<dim3(QSA_CMB, T), QSA_SEL_THREADS, 0, s>>>(scores, cm, max_pools, pos0);
             k_idx_select_c<2048, true><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, cm);
             return;
         }
