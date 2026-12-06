@@ -1492,10 +1492,95 @@ static void qsa_dump_scores(const float* scores, int max_pools, const int* pos0,
 
 // FNX_QSA_SEL=1 (the P100 port): k_idx_select_c for a window's or a prompt group's rows instead of k_idx_select (qsa.cuh: a bound,
 // the candidates no less than it, k_idx_select's steps on those alone; the same cells and counts). The same grid, a block a row.
+// FNX_QSA_SEL=2: the chunk maxima of MAXT rows on each card (the engine's buffer, qsa_set_cm on the card at its start)
+constexpr int QSA_CM_DEVS = 64;
+unsigned* qsa_cm_[QSA_CM_DEVS] = {};
+static int qsa_cm_dev() {
+    int dev = -1;
+    const cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess || dev < 0 || dev >= QSA_CM_DEVS) throw std::runtime_error("FNX_QSA_SEL=2: no card to keep the chunk maxima for");
+    return dev;
+}
+void qsa_set_cm(unsigned* cm) { qsa_cm_[qsa_cm_dev()] = cm; }
+int qsa_cm_words() { return QSA_CM; }
+
+// FNX_QSA_SELTEST=1 (a check, at the engine's start on each card): FNX_QSA_SEL=2's cells against FNX_QSA_SEL=1's on rows of made-up
+// scores (uniform; eight levels, so ties; mostly zeros; high ones bunched in one stretch; rising) at lengths 2,049 .. 262,143
+// blocks, windows of 1, 4 and 16 rows, for either card's blocks. Prints the rows compared and the ones that differ.
+__global__ void k_qsa_test_fill(float* scores, int max_pools, int T, int pos0, int kind, unsigned seed) {
+    const int t = blockIdx.y, nv = (pos0 + t + 1) / QSA_POOL;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nv; j += gridDim.x * blockDim.x) {
+        unsigned h = seed ^ (unsigned) (t * 0x9E3779B1u) ^ (unsigned) (j * 0x85EBCA77u);
+        h ^= h >> 15; h *= 0x2C1B3C6Du; h ^= h >> 12; h *= 0x297A2D39u; h ^= h >> 15;
+        const float u = (float) (h >> 8) * (1.0f / 16777216.0f);
+        float v = u;
+        if (kind == 1) v = floorf(u * 8.f) * 0.125f;                                   // eight levels
+        else if (kind == 2) v = u < 0.97f ? 0.f : u;                                   // mostly zeros
+        else if (kind == 3) v = (j >= nv / 3 && j < nv / 3 + 4000) ? 2.f + u : u * 0.5f;   // a bunch of high ones
+        else if (kind == 4) v = (float) j * 1e-6f + u * 1e-7f;                         // rising
+        scores[(size_t) t * max_pools + j] = v;
+    }
+}
+static int qsa_sel_selftest() {
+    constexpr int MP = 262144;
+    float* sc = nullptr;
+    int *pos = nullptr, *c1 = nullptr, *c2 = nullptr, *n1 = nullptr, *n2 = nullptr;
+    unsigned* cm = nullptr;
+    auto chk = [](cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(std::string("qsa_sel_selftest: ") + cudaGetErrorString(e)); };
+    chk(cudaMalloc(&sc, (size_t) MAXT * MP * sizeof(float)));
+    chk(cudaMalloc(&pos, sizeof(int)));
+    chk(cudaMalloc(&c1, (size_t) MAXT * QSA_MAXSEL * sizeof(int)));
+    chk(cudaMalloc(&c2, (size_t) MAXT * QSA_MAXSEL * sizeof(int)));
+    chk(cudaMalloc(&n1, MAXT * sizeof(int)));
+    chk(cudaMalloc(&n2, MAXT * sizeof(int)));
+    chk(cudaMalloc(&cm, (size_t) MAXT * QSA_CM * sizeof(unsigned)));
+    const int nvs[] = {2049, 2600, 4097, 9001, 32768, 65537, 100003, 229376, 262143 - MAXT};
+    const int Ts[] = {1, 4, 16};
+    std::vector<int> h1((size_t) MAXT * QSA_MAXSEL), h2((size_t) MAXT * QSA_MAXSEL), hn1(MAXT), hn2(MAXT);
+    long rows = 0, bad = 0;
+    unsigned seed = 12345;
+    for (int nv : nvs)
+        for (int T : Ts)
+            for (int kind = 0; kind < 5; ++kind)
+                for (int card = 0; card < 2; ++card) {
+                    const int p0 = nv * QSA_POOL + (kind & 3) - (T - 1);   // the rows' positions p0 .. p0 + T - 1: the last sees nv (or nv + 1) blocks
+                    chk(cudaMemcpy(pos, &p0, sizeof(int), cudaMemcpyHostToDevice));
+                    k_qsa_test_fill<<<dim3(256, T), 256>>>(sc, MP, T, p0, kind, seed += 7919);
+                    k_idx_select_c<2048><<<T, QSA_SEL_THREADS>>>(sc, c1, n1, MP, pos, card);
+                    k_qsa_cmax<<<dim3(QSA_CM / 64, T), 256>>>(sc, cm, MP, pos);
+                    k_idx_select_c<2048, true><<<T, QSA_SEL_THREADS>>>(sc, c2, n2, MP, pos, card, cm);
+                    chk(cudaDeviceSynchronize());
+                    chk(cudaMemcpy(hn1.data(), n1, T * sizeof(int), cudaMemcpyDeviceToHost));
+                    chk(cudaMemcpy(hn2.data(), n2, T * sizeof(int), cudaMemcpyDeviceToHost));
+                    chk(cudaMemcpy(h1.data(), c1, (size_t) T * QSA_MAXSEL * sizeof(int), cudaMemcpyDeviceToHost));
+                    chk(cudaMemcpy(h2.data(), c2, (size_t) T * QSA_MAXSEL * sizeof(int), cudaMemcpyDeviceToHost));
+                    for (int t = 0; t < T; ++t) {
+                        ++rows;
+                        bool same = hn1[t] == hn2[t];
+                        for (int i = 0; same && i < hn1[t]; ++i) same = h1[(size_t) t * QSA_MAXSEL + i] == h2[(size_t) t * QSA_MAXSEL + i];
+                        if (!same) {
+                            if (bad < 8) std::fprintf(stderr, "fnx: FNX_QSA_SELTEST: differs: nv %d T %d kind %d card %d row %d: %d against %d cells\n", nv, T, kind, card, t, hn2[t], hn1[t]);
+                            ++bad;
+                        }
+                    }
+                }
+    cudaFree(sc); cudaFree(pos); cudaFree(c1); cudaFree(c2); cudaFree(n1); cudaFree(n2); cudaFree(cm);
+    std::fprintf(stderr, "fnx: FNX_QSA_SELTEST: %ld rows, %ld differ\n", rows, bad);
+    return (int) bad;
+}
+void qsa_set_cm_test() { if (env_int("FNX_QSA_SELTEST", 0)) qsa_sel_selftest(); }
+
 static void qsa_select_rows(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, cudaStream_t s) {
     qsa_dump_scores(scores, max_pools, pos0, T, card, s);
-    static const bool on = env_int("FNX_QSA_SEL", 0) != 0;
-    if (on) k_idx_select_c<2048><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card);
+    static const int sel = (int) env_int("FNX_QSA_SEL", 0);
+    if (sel == 2 && T <= MAXT) {   // a window's rows (a prompt's groups of more rows: as FNX_QSA_SEL=1)
+        if (unsigned* cm = qsa_cm_[qsa_cm_dev()]) {
+            k_qsa_cmax<<<dim3(QSA_CM / 64, T), 256, 0, s>>>(scores, cm, max_pools, pos0);
+            k_idx_select_c<2048, true><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, cm);
+            return;
+        }
+    }
+    if (sel) k_idx_select_c<2048><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card);
     else k_idx_select<<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, LaneRows{});
 }
 

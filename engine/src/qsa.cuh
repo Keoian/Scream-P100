@@ -684,9 +684,36 @@ static __device__ __noinline__ void selc_all(const unsigned* __restrict__ key, i
     }
 }
 
-template <int ALL>
-__global__ void __launch_bounds__(QSA_SEL_THREADS, 2) k_idx_select_c(const float* __restrict__ scores, int* __restrict__ cells,
-                                                                     int* __restrict__ n_cells, int max_pools, const int* pos0p, int card) {
+// FNX_QSA_SEL=2 (6 Dec 2026): k_idx_select_c with its first pass on the whole card. k_idx_select_c's three passes over a row's
+// scores run in one block (one multiprocessor of 56 for a row): at a 262k position 60 us a layer whatever the window's rows,
+// at 917k about 0.2 ms, a tenth of a decode window there. Here k_qsa_cmax first takes the maxima of QSA_CM chunks of each row
+// (contiguous, 4 lanes a chunk, every multiprocessor), and the row's block then (1) takes a thread's largest score as the largest
+// of its chunks' maxima (chunks tid, tid + 1024, ...: spread over the row as k_idx_select_c's strided scores, so L is as high),
+// the bound L as k_idx_select_c's from those (512 threads at least hold a score no less than L, in disjoint chunks); (2) lists
+// the chunks whose maximum is no less than L, in order; (3) runs
+// k_idx_select_c's passes 2 and 3 over those chunks' scores alone, as one array in index order. Every score no less than L is in
+// such a chunk, so the candidates, in the same order, and the cells are k_idx_select_c's. More than QSA_QC_CAP such chunks or
+// QSA_SELC_CAP candidates: k_idx_select's passes, as there. Windows only (T <= MAXT: the maxima are kept for MAXT rows).
+constexpr int QSA_CM = 16384;      // chunk maxima a row
+constexpr int QSA_QC_CAP = 2048;   // chunks the candidates come from, at most
+
+__global__ void __launch_bounds__(256) k_qsa_cmax(const float* __restrict__ scores, unsigned* __restrict__ cm, int max_pools, const int* pos0p) {
+    const int t = blockIdx.y, p = *pos0p + t, nv = (p + 1) / QSA_POOL;
+    if (nv <= QSA_TOP) return;   // the block's (one row)
+    const int g = blockIdx.x * 64 + (threadIdx.x >> 2), sub = threadIdx.x & 3;   // chunk g, its lane sub of 4
+    const int cs = (nv + QSA_CM - 1) / QSA_CM, j0 = min(nv, g * cs), j1 = min(nv, j0 + cs);
+    const unsigned* key = reinterpret_cast<const unsigned*>(scores + (size_t) t * max_pools);
+    unsigned m = 0;
+    for (int j = j0 + sub; j < j1; j += 4) m = max(m, key[j]);
+    m = max(m, __shfl_xor_sync(0xffffffffu, m, 1));
+    m = max(m, __shfl_xor_sync(0xffffffffu, m, 2));
+    if (sub == 0) cm[(size_t) t * QSA_CM + g] = m;
+}
+
+template <int ALL, bool CM = false>
+__global__ void __launch_bounds__(QSA_SEL_THREADS, CM ? 1 : 2) k_idx_select_c(const float* __restrict__ scores, int* __restrict__ cells,
+                                                                     int* __restrict__ n_cells, int max_pools, const int* pos0p, int card,
+                                                                     const unsigned* __restrict__ cm = nullptr) {
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int p = *pos0p + t, nv = (p + 1) / QSA_POOL, n_tail = (p + 1) % QSA_POOL;
     if (nv <= QSA_TOP) {
@@ -705,9 +732,22 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, 2) k_idx_select_c(const float
     const int wc = (((nv + 31) >> 5) + 31) & ~31, w0 = min(nv, warp * wc), w1 = min(nv, w0 + wc);
     unsigned L = 0;
     int woff = w0, nc = nv;
+    // FNX_QSA_SEL=2 (CM): passes 2 and 3 over the chunks no less than L, as one array v = 0 .. Q - 1 (cs scores a chunk)
+    __shared__ int qc[CM ? QSA_QC_CAP : 1];
+    const bool virt = CM && nv > ALL;
+    const int cs = (nv + QSA_CM - 1) / QSA_CM;
+    int Q = nv, ww0 = w0, ww1 = w1;
     if (nv > ALL) {
         unsigned m = 0;   // 1: the largest of the thread's scores (tid, tid + 1024, ...); none: 0, which bounds nothing wrongly
-        for (int j = tid; j < nv; j += QSA_SEL_THREADS) m = max(m, key[j]);
+        int c0 = 0, c1 = 0;
+        if constexpr (CM) {   // ... or of its chunks' maxima, chunks tid, tid + 1024, ... (nch > 2048: two a thread at least; strided as
+                              // the scores there, so every warp's maxima come from the whole row and L stays high)
+            const int nch = (nv + cs - 1) / cs;
+            for (int c = tid; c < nch; c += QSA_SEL_THREADS) m = max(m, cm[(size_t) t * QSA_CM + c]);
+            c0 = tid * nch / QSA_SEL_THREADS, c1 = (tid + 1) * nch / QSA_SEL_THREADS;   // the thread's chunks for the list, in order
+        } else {
+            for (int j = tid; j < nv; j += QSA_SEL_THREADS) m = max(m, key[j]);
+        }
         int rank = 0;   // the lanes with a larger maximum (ties: the lower lane first)
 #pragma unroll
         for (int r = 1; r < 32; ++r) {
@@ -722,11 +762,29 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, 2) k_idx_select_c(const float
         L = sw[lane];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) L = min(L, __shfl_xor_sync(FULL, L, o));
+        if constexpr (CM) {   // the chunks no less than L, in order
+            int q = 0;
+            for (int c = c0; c < c1; ++c) q += cm[(size_t) t * QSA_CM + c] >= L;
+            int nq;
+            int o = selc_scan(q, sc, nq);
+            if (nq > QSA_QC_CAP) {
+                selc_all(key, row, n_cells, t, p, card, hist, ps, cj, cj + QSA_SEL_THREADS);
+                return;
+            }
+            for (int c = c0; c < c1; ++c)
+                if (cm[(size_t) t * QSA_CM + c] >= L) qc[o++] = c;
+            __syncthreads();
+            Q = nq * cs;
+            const int wq = (((Q + 31) >> 5) + 31) & ~31;
+            ww0 = min(Q, warp * wq), ww1 = min(Q, ww0 + wq);
+        }
         int cnt = 0;   // 2: the warp's candidates
-        for (int j0 = w0; j0 < w1; j0 += 32) {
-            const int j = j0 + lane;
-            const unsigned k = j < w1 ? key[j] : 0u;
-            cnt += __popc(__ballot_sync(FULL, j < w1 && k >= L));
+        for (int j0 = ww0; j0 < ww1; j0 += 32) {
+            const int v = j0 + lane;
+            const int j = !virt ? v : v < ww1 ? qc[v / cs] * cs + v % cs : nv;
+            const bool in = v < ww1 && j < nv;
+            const unsigned k = in ? key[j] : 0u;
+            cnt += __popc(__ballot_sync(FULL, in && k >= L));
         }
         if (lane == 0) sc[warp] = cnt;
         __syncthreads();
@@ -745,10 +803,12 @@ __global__ void __launch_bounds__(QSA_SEL_THREADS, 2) k_idx_select_c(const float
             return;
         }
     }
-    for (int j0 = w0; j0 < w1; j0 += 32) {   // 3: the candidates in index order
-        const int j = j0 + lane;
-        const unsigned k = j < w1 ? key[j] : 0u;
-        const bool c = j < w1 && k >= L;
+    for (int j0 = ww0; j0 < ww1; j0 += 32) {   // 3: the candidates in index order
+        const int v = j0 + lane;
+        const int j = !virt ? v : v < ww1 ? qc[v / cs] * cs + v % cs : nv;
+        const bool in = v < ww1 && j < nv;
+        const unsigned k = in ? key[j] : 0u;
+        const bool c = in && k >= L;
         const unsigned mk = __ballot_sync(FULL, c);
         if (c) {
             const int i = woff + __popc(mk & ((1u << lane) - 1u));
