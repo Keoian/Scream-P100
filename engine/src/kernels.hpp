@@ -386,6 +386,7 @@ struct Ring {
     void* next_ag;
     void* peer_in[NCARD] = {};   // every card's `in` (the one-hop sum reads each card's mailbox)
     bool onehop = false;         // NCARD > 2 and fp16 words: one hop for a window's sum (k_ring_a2a), the ring's 2 (NCARD - 1) hops otherwise
+    bool x1 = false;             // FNX_RING_X1=1 (two cards): the ring's window sums in one round trip, the same bits (k_ring_x1)
     // FNX_PEER (AMD, src/hip/peer.h): the one-hop sum pushed into the other cards' device memory instead of read from host mailboxes. pk: this card's mailbox
     // [2 sets][NCARD sources][MAXT * N / 2] tagged words (fine-grained device memory); peer_pk[d]: card d's
     void* pk = nullptr;

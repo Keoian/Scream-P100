@@ -1023,6 +1023,55 @@ __global__ void k_ring(Ring r, float* x, int T, const unsigned* tagp, int call, 
     }
 }
 
+// FNX_RING_X1=1 (two cards, fp16 ring, a window of at most MAXT rows): the ring's own sums in one host round trip instead of two. The
+// ring sends chunk c's addend from card c as fp16 and card c + 1 adds its fp32 addend to it, rounds to fp16 and sends that back:
+// v = fp16(fp32(fp16(x_c)) + x_c+1). Here each card writes, for chunk g (its own), its fp16-rounded addend as one tagged word, and
+// for chunk g + 1 (which the ring has it finish) its fp32 addend as two tagged words, into the other card's `ag` (2 words a pair,
+// N words a row); then each card reads the other's words and forms the same v from the same two operands, so both cards hold the
+// ring's bits. 12 bytes a pair on the wire against the ring's 16, and one cross-card wait instead of two
+#if FNX_NCARD == 2
+__global__ void k_ring_x1(Ring r, float* x, int T, const unsigned* tagp, int call, RingMoe m) {
+    // mailbox row (N words): [fp16 words of the chunk the writer sends: NP / 2 | fp32 pairs of the chunk the writer finishes: NP / 2 x 16 bytes].
+    // A warp's pairs lie in one chunk (NP / 2 is a multiple of 32), so it either sends fp16 and reads fp32 or the other way round, all coalesced
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int g = r.card, n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x;
+    constexpr int HP = NP / 2;
+    const size_t set = (size_t) (tag & 1) * r.rows * N;
+    unsigned long long* mine = (unsigned long long*) r.ag + set;         // the other card writes here
+    unsigned long long* theirs = (unsigned long long*) r.next_ag + set;  // this card writes here
+    const unsigned long long tt = (unsigned long long) tag << 32;
+    for (int e = tid; e < T * NP; e += n) {
+        const int t = e / NP, p = e % NP, c = p >= HP ? 1 : 0, q = p - c * HP;
+        const float2 v = ring_x2(x, m, T, t, p);
+        unsigned long long* wrow = theirs + (size_t) t * N;
+        const unsigned long long* rrow = mine + (size_t) t * N;
+        float2 s;
+        if (c == g) {   // this card's chunk: send fp16(v); the other card's fp32 addend comes as one 16-byte word
+            rput(wrow + q, v, tag, r.err);
+            const float2 a = __half22float2(__floats2half2_rn(v.x, v.y));
+            const unsigned long long* rw = rrow + HP + 2 * q;
+            const long long t0 = clock64();
+            unsigned long long w0, w1;
+            for (;;) {
+                asm volatile("ld.volatile.v2.u64 {%0, %1}, [%2];" : "=l"(w0), "=l"(w1) : "l"(rw) : "memory");
+                if ((unsigned) (w0 >> 32) == tag && (unsigned) (w1 >> 32) == tag) break;
+                if (clock64() - t0 > 4000000000LL) { atomicOr(r.err, 1u); break; }
+            }
+            s = add2(a, make_float2(__uint_as_float((unsigned) w0), __uint_as_float((unsigned) w1)));
+        } else {        // the other card's chunk: send v as fp32 (one 16-byte word); add it to the other card's fp16 addend
+            if (!(isfinite(v.x) && isfinite(v.y))) atomicOr(r.err, 2u);
+            asm volatile("st.volatile.v2.u64 [%0], {%1, %2};" :: "l"(wrow + HP + 2 * q), "l"((unsigned long long) __float_as_uint(v.x) | tt),
+                         "l"((unsigned long long) __float_as_uint(v.y) | tt) : "memory");
+            s = add2(rtake(rrow + q, tag, r.err), v);
+        }
+        if (!(fabsf(s.x) <= RING_MAX && fabsf(s.y) <= RING_MAX)) atomicOr(r.err, 2u);
+        const float2 o = __half22float2(__floats2half2_rn(s.x, s.y));
+        x[2 * e] = o.x;
+        x[2 * e + 1] = o.y;
+    }
+}
+#endif
+
 // The window sum in ONE hop (NCARD > 2, fp16 words): every card writes its addend of every (row, pair) once, as a tagged word, into its own host
 // mailbox ([2 sets][MAXT][NP] words, inside the ring's `in` buffer), then reads the other cards' words and adds all NCARD values in card order 0 ..
 // NCARD - 1 in fp32 (its own addend rounded to fp16 first, as the others see it): every card gets the same sum, with one fp16 rounding per addend
@@ -1928,6 +1977,13 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
         ck_launch("ring_sum (one hop, peer push)");
         return;
     }
+#if FNX_NCARD == 2
+    if (r.x1 && !r.f32 && T <= MAXT) {
+        k_ring_x1<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
+        ck_launch("ring_sum (x1)");
+        return;
+    }
+#endif
     if (r.onehop && T <= MAXT) {
         k_ring_a2a<<<grid, 256, 0, (cudaStream_t) st>>>(r, x, T, tag, call, m);
         ck_launch("ring_sum (one hop)");
