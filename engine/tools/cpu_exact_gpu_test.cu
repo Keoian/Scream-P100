@@ -1,7 +1,8 @@
 // cpu_exact_gpu_test.cu: FNX_CPU_EXACT against the card itself (a P100: the row kernels and HFMA2 are the ones the engine runs).
 //   cpu_exact_gpu_test [DEV]
 //   1. the card's __hfma2, __hmul2 and __float2half_rn against the CPU's oracle (src/cpu_experts.cpp), lane by lane, bit for bit;
-//   2. random experts of every type the exact path covers (gate|up Q4_K/Q5_K, down IQ4_NL/Q5_1/Q8_0), 1 to 16 tokens: the card's row
+//   2. random experts of every type the exact path covers (gate|up Q4_K/Q5_K, down IQ4_NL/Q5_1/Q8_0/Q5_K/Q6_K half blocks), 1 to 16 tokens:
+//      (gate|up lanes as the engine takes them: p100_rows_lanes_kq, so run it with and without FNX_ROWS_G1) the card's row
 //      kernels (p100_moe_rows_phase, phase 0) against the CPU's exact kernels; the SwiGLU of the handoff (k_cpu_swiglu, through
 //      p100_cpu_swiglu_probe) against the card's own two (k_swiglu_after, swiglu_h16); then the card's down rows of the card's h
 //      against the CPU's of the same h. Every value bit for bit.
@@ -115,6 +116,7 @@ void fill_row(uint32_t type, int n, uint8_t* p, int lo, int hi) {
         case cx::T_Q8_0: for (int b = 0; b < n / 32; ++b) put((size_t) b * 34, rnd_half(lo, hi, false)); break;
         case cx::T_Q4_K: for (int b = 0; b < n / 256; ++b) put((size_t) b * 144, rnd_half(lo, hi, false)), put((size_t) b * 144 + 2, rnd_half(lo, hi, false)); break;
         case cx::T_Q5_K: for (int b = 0; b < n / 256; ++b) put((size_t) b * 176, rnd_half(lo, hi, false)), put((size_t) b * 176 + 2, rnd_half(lo, hi, false)); break;
+        case cx::T_Q6_KH: for (int b = 0; b < n / 128; ++b) put((size_t) b * 106 + 104, rnd_half(lo, hi, false)); break;   // random int8 scales
         default: break;
     }
 }
@@ -137,9 +139,10 @@ void test_rows(cudaStream_t st) {
     long n_gu = 0, b_gu = 0, n_h = 0, b_h = 0, n_dn = 0, b_dn = 0;
     cx::Pool pool(3, {});
     for (uint32_t gt : {cx::T_Q4_K, cx::T_Q5_K})
-        for (uint32_t dt : {cx::T_IQ4_NL, cx::T_Q5_1, cx::T_Q8_0})
+        for (uint32_t dt : {cx::T_IQ4_NL, cx::T_Q5_1, cx::T_Q8_0, cx::T_Q5_K, cx::T_Q6_KH})
             for (int nt : {1, 2, 3, 5, 9, 16})
                 for (int range = 0; range < 2; ++range) {
+                    if (dt == cx::T_Q6_KH && p100_rows_lanes_kq(ffs) != 1) continue;   // the engine refuses this (p100_cpu.cuh)
                     const int slo = range ? 1 : 3, shi = range ? 20 : 8;
                     const size_t gb = cx::row_bytes(gt, N), db = cx::row_bytes(dt, ffs);
                     std::vector<uint8_t> gu((size_t) 2 * ffs * gb), dn((size_t) N * db);
@@ -181,7 +184,7 @@ void test_rows(cudaStream_t st) {
                     cx::f16_to_f32(x16.data(), x.data(), x.size());
                     cx::f16_to_f32(h1.data(), h.data(), h.size());
                     cx::Work w;
-                    w.gu_type = gt, w.dn_type = dt, w.ffs = ffs, w.N = N, w.x = x.data(), w.x_stride = N, w.out_stride = N, w.exact = true, w.gu_lanes = FNX_ROW_G;
+                    w.gu_type = gt, w.dn_type = dt, w.ffs = ffs, w.N = N, w.x = x.data(), w.x_stride = N, w.out_stride = N, w.exact = true, w.gu_lanes = p100_rows_lanes_kq(N);
                     cx::Expert e;
                     e.gu = gu.data(), e.dn = dn.data(), e.n = nt, e.h = h.data(), e.out = o_cpu.data(), e.gu_out = g_cpu.data();
                     for (int k = 0; k < nt; ++k) e.rows[k] = k;
@@ -216,6 +219,8 @@ int main(int argc, char** argv) {
         cudaStream_t st;
         ck(cudaStreamCreate(&st), "stream");
         test_ops(1 << 23);
+        std::printf("FNX_ROWS_G1=%s: gate|up rows in %d lane(s), a 256-value down row in %d\n", std::getenv("FNX_ROWS_G1") ? std::getenv("FNX_ROWS_G1") : "unset",
+                    p100_rows_lanes_kq(N), p100_rows_lanes_kq(FF / FNX_NCARD));
         test_rows(st);
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

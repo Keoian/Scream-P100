@@ -823,6 +823,16 @@ void rows_d_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     else if (T <= 12) k_moe_rows_d<TY, 12, RB><<<g, RB * 32, 12 * 640 + w6, s>>>(a);
     else k_moe_rows_d<TY, 16, RB><<<g, RB * 32, 16 * 640 + w6, s>>>(a);
 }
+// FNX_ROWS_G1 (below): 0, 4 or 8
+inline int rows_g1() {
+    static const int v = [] {
+        const char* e = std::getenv("FNX_ROWS_G1");
+        const int g = e ? std::atoi(e) : 0;
+        if (g != 0 && g != 4 && g != 8) throw std::runtime_error("FNX_ROWS_G1: 0, 4 or 8 lanes a gate|up row");
+        return g;
+    }();
+    return v;
+}
 
 template <int TY>
 void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
@@ -869,12 +879,7 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     // row (K >= 1024, gate|up) takes G1 lanes, a row of one group (K <= 256: Qwen4-35B's K-quant down, a card's 256 of 512 values) one.
     // By type alone (kRowG) a Q5_K down row took 2 lanes of which one had nothing, and the gate|up launch had ~32 blocks for 56 SMs.
     // Tables (IQ types) keep their launch: these instantiations are for the table-free types
-    static const int g1 = [] {
-        const char* e = std::getenv("FNX_ROWS_G1");
-        const int v = e ? std::atoi(e) : 0;
-        if (v != 0 && v != 4 && v != 8) throw std::runtime_error("FNX_ROWS_G1: 0, 4 or 8 lanes a gate|up row");
-        return v;
-    }();
+    const int g1 = rows_g1();
     if constexpr (TabU<TY>::n == 0) {
         if (g1 && a.phase != 2) {
             if (a.K <= 256) rows_launch_bt<TY, 128, 1>(a, T, njobs_cap, s);
@@ -890,6 +895,13 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
 }
 
 }  // namespace
+
+// the lanes a K-quant row of K values takes in phases 0 and 1 (rows_launch): FNX_CPU_EXACT adds a gate|up row's parts as they do.
+// With FNX_ROWS_G1 by the row's length (Qwen4-35B's 2,048-value gate|up rows 4 or 8 lanes, its 256-value down rows 1), else FNX_ROW_G
+int p100_rows_lanes_kq(int K) {
+    if (const int g1 = rows_g1()) return K <= 256 ? 1 : (K < 1024 || g1 == 4) ? 4 : 8;
+    return FNX_ROW_G;
+}
 
 bool p100_rows_on() {
     static const bool on = [] {

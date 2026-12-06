@@ -176,20 +176,23 @@ void fill_row(uint32_t type, int n, uint8_t* p, int lo, int hi) {
         case T_Q8_0: for (int b = 0; b < n / 32; ++b) put((size_t) b * 34, rnd_half(lo, hi, false)); break;
         case T_Q4_K: for (int b = 0; b < n / 256; ++b) put((size_t) b * 144, rnd_half(lo, hi, false)), put((size_t) b * 144 + 2, rnd_half(lo, hi, false)); break;
         case T_Q5_K: for (int b = 0; b < n / 256; ++b) put((size_t) b * 176, rnd_half(lo, hi, false)), put((size_t) b * 176 + 2, rnd_half(lo, hi, false)); break;
+        case T_Q6_KH: for (int b = 0; b < n / 128; ++b) put((size_t) b * 106 + 104, rnd_half(lo, hi, false)); break;
         default: break;
     }
 }
 
 void test_kernels(bool through_pool) {
-    const int N = 2560, ffs = 320, R = 48;   // R rows of each kind (not a multiple of 16: the kernels' tails)
+    const int N = 2560, R = 48;   // R rows of each kind (not a multiple of 16: the kernels' tails)
     long rows = 0, bad = 0;
     const uint64_t ref0 = exact_ref_runs();
     Pool pool(3, {});
     for (uint32_t gt : {T_Q4_K, T_Q5_K})
-        for (uint32_t dt : {T_IQ4_NL, T_Q5_1, T_Q8_0})
+        for (uint32_t dt : {T_IQ4_NL, T_Q5_1, T_Q8_0, T_Q5_K, T_Q6_KH})
             for (int lanes : {1, 2, 4})
                 for (int nt : {1, 3})
                     for (int range = 0; range < 2; ++range) {   // 0: scales and values as in a model; 1: wide (ties, subnormals, overflow)
+                        // a card's FF: Flash-Next's 320, Qwen4-35B's 256 for its K-quant down rows (whole super-blocks)
+                        const int ffs = dt == T_Q5_K || dt == T_Q6_KH ? 256 : 320;
                         const int slo = range ? 1 : 3, shi = range ? 20 : 8;
                         std::vector<uint8_t> gu((size_t) 2 * ffs * row_bytes(gt, N)), dn((size_t) N * row_bytes(dt, ffs));
                         for (int j = 0; j < 2 * ffs; ++j) fill_row(gt, N, gu.data() + (size_t) j * row_bytes(gt, N), slo, shi);
@@ -243,7 +246,7 @@ void test_kernels(bool through_pool) {
     const long refs = (long) (exact_ref_runs() - ref0);
     CHECK(bad == 0, "exact kernels%s: %ld of %ld row sums differ from the card's steps", through_pool ? " (pool)" : "", bad, rows);
     CHECK(refs > 0, "exact kernels%s: no run left fp16's range: the oracle's path was not reached", through_pool ? " (pool)" : "");
-    if (!bad) std::printf("exact kernels%s: %ld row sums bit for bit the card's steps (Q4_K/Q5_K gate|up with 1, 2, 4 lanes; IQ4_NL/Q5_1/Q8_0 down; 1 and 3 tokens); "
+    if (!bad) std::printf("exact kernels%s: %ld row sums bit for bit the card's steps (Q4_K/Q5_K gate|up with 1, 2, 4 lanes; IQ4_NL/Q5_1/Q8_0/Q5_K/Q6_K-half down; 1 and 3 tokens); "
                 "%ld runs past fp16's range by the oracle\n", through_pool ? ", through the pool" : "", rows, refs);
 }
 

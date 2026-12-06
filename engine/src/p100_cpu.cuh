@@ -772,12 +772,19 @@ void* p100_cpu_start(int dev, int rank, int share, const char* const* host_gu, c
     if (p100_cpu_exact_env()) {
         bool ok = true;
         for (int l = 0; l < NL; ++l) ok = ok && cpux::exact_ok(gu_type[l], dn_type[l]);
-        c->gu_lanes = FNX_ROW_G;   // the card's lanes a gate|up row in phases 0 and 1 (p100_moe_rows.cuh)
-        if (!ok || ffs % 8 || (c->gu_lanes != 1 && c->gu_lanes != 2 && c->gu_lanes != 4 && c->gu_lanes != 8))
+        // the card's lanes a gate|up row (N values) in phases 0 and 1: FNX_ROWS_G1 by the row's length (Qwen4-35B), else FNX_ROW_G.
+        // A K-quant down row of one group (256 values a card) is one lane's with FNX_ROWS_G1, and FNX_ROW_G's other lane has nothing
+        c->gu_lanes = p100_rows_lanes_kq(N);
+        // the CPU sums a Q6_K half-block down row (two 128-value groups a card) in one lane: the card does too only with FNX_ROWS_G1
+        bool q6_one_lane = true;
+        for (int l = 0; l < NL; ++l) q6_one_lane = q6_one_lane && (dn_type[l] != cpux::T_Q6_KH || p100_rows_lanes_kq(ffs) == 1);
+        if (!ok || !q6_one_lane || ffs % 8 || (c->gu_lanes != 1 && c->gu_lanes != 2 && c->gu_lanes != 4 && c->gu_lanes != 8))
             std::fprintf(stderr, "fnx: FNX_CPU_EXACT: %s, so the CPU's rows stay as without it (fp32 sums, not bit-exact)\n",
-                         ok ? "FNX_ROW_G is not 1, 2, 4 or 8 (or an expert's width is not a multiple of 8)"
-                            : "a layer's expert types have no exact steps on the CPU (gate|up Q4_K or Q5_K, down IQ4_NL, Q5_1 or Q8_0)");
+                         !ok ? "a layer's expert types have no exact steps on the CPU (gate|up Q4_K or Q5_K, down IQ4_NL, Q5_1, Q8_0, Q5_K or Q6_K)"
+                         : !q6_one_lane ? "Q6_K down rows take more than one lane on the card without FNX_ROWS_G1"
+                                        : "the gate|up lanes are not 1, 2, 4 or 8 (or an expert's width is not a multiple of 8)");
         else {
+            std::fprintf(stderr, "fnx: FNX_CPU_EXACT: the CPU's rows in the card's arithmetic, gate|up rows in %d lane(s)\n", c->gu_lanes);
             const size_t gst = CPU_HDR + (size_t) DMA_MAX * 2 * ffs * sizeof(float), hbs = CPU_HB_HDR + (size_t) DMA_MAX * ffs * sizeof(uint16_t);
             if (cudaHostAlloc((void**) &c->gstage_h, gst, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**) &c->gstage_m, c->gstage_h, 0) != cudaSuccess || cudaMalloc(&c->gstage_d, gst) != cudaSuccess ||

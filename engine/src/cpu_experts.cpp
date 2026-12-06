@@ -462,7 +462,8 @@ uint16_t f16_from_f32_ref(float f) {
 float f16_to_f32(uint16_t h) { return half_f(h); }
 
 bool exact_ok(uint32_t gu_type, uint32_t dn_type) {
-    return (gu_type == T_Q4_K || gu_type == T_Q5_K) && (dn_type == T_IQ4_NL || dn_type == T_Q5_1 || dn_type == T_Q8_0);
+    return (gu_type == T_Q4_K || gu_type == T_Q5_K) &&
+           (dn_type == T_IQ4_NL || dn_type == T_Q5_1 || dn_type == T_Q8_0 || dn_type == T_Q5_K || dn_type == T_Q6_KH);
 }
 
 // the card's gate|up row (p100_moe_rows.cuh k_moe_rows, kq_finish of p100_iq_gemm.cuh) with the oracle's steps: `lanes` parts, part p
@@ -498,22 +499,44 @@ float gu_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* 
         for (int p = 0; p + o < lanes; p += 2 * o) s[p] = s[p] + s[p + o];
     return s[0];
 }
-// the card's down row (one lane): IQ4_NL fp16(v d), Q8_0 fp16(q d), Q5_1 fp16(q d + m)
+// the card's down row (one lane): IQ4_NL fp16(v d), Q8_0 fp16(q d), Q5_1 fp16(q d + m); Qwen4-35B's K-quant down rows (kq_finish of
+// p100_iq_gemm.cuh): Q5_K fp16(q fp16(d sc) + fp16(-dmin m)) as its gate|up, Q6_K half blocks fp16((q - 32) fp16(d sc)), a scale a 16 values
 float dn_row_card_ref(uint32_t type, const uint8_t* row, int n, const uint16_t* h) {
     const int bb = type == T_Q5_1 ? 24 : type == T_Q8_0 ? 34 : 18;
     float s = 0.f;
     for (int b = 0; b < n / 32; ++b) {
-        const uint8_t* blk = row + (size_t) b * bb;
-        const uint16_t D = rd16(blk);
         uint16_t w[32];
-        for (int l = 0; l < 32; ++l) {
-            if (type == T_Q8_0) w[l] = h16_mul_ref(h16_int((int8_t) blk[2 + l]), D);
-            else if (type == T_IQ4_NL) w[l] = h16_mul_ref(h16_int(KV_IQ4NL[(l < 16 ? blk[2 + l] : blk[2 + l - 16] >> 4) & 15]), D);
-            else {
-                uint32_t qh;
-                std::memcpy(&qh, blk + 4, 4);
-                const int q = ((l < 16 ? blk[8 + l] : blk[8 + l - 16] >> 4) & 15) | (int) (((qh >> l) & 1u) << 4);
-                w[l] = f16_fma_ref(h16_int(q), D, rd16(blk + 2));
+        if (type == T_Q5_K) {   // run b: sub-block b & 7 of super-block b >> 3
+            const uint8_t* blk = row + (size_t) (b >> 3) * 176;
+            const int ib = b & 7;
+            uint8_t sc, m;
+            scale_min_k4(ib, blk + 4, sc, m);
+            const uint16_t A = f16_from_f32_ref(half_f(rd16(blk)) * (float) sc), B = f16_from_f32_ref(-half_f(rd16(blk + 2)) * (float) m);
+            for (int l = 0; l < 32; ++l) {
+                const int q = ((blk[48 + 32 * (ib >> 1) + l] >> (4 * (ib & 1))) & 15) | (((blk[16 + l] >> ib) & 1) << 4);
+                w[l] = f16_fma_ref(h16_int(q), A, B);
+            }
+        } else if (type == T_Q6_KH) {   // run b: quarter b & 3 of half block b >> 2 [ql 64 | qh 32 | scales 8 | d]
+            const uint8_t* blk = row + (size_t) (b >> 2) * 106;
+            const int ib = b & 3;
+            const float d = half_f(rd16(blk + 104));
+            const uint16_t A0 = f16_from_f32_ref(d * (float) (int8_t) blk[96 + 2 * ib]), A1 = f16_from_f32_ref(d * (float) (int8_t) blk[97 + 2 * ib]);
+            for (int l = 0; l < 32; ++l) {
+                const int q = ((blk[32 * (ib & 1) + l] >> (4 * (ib >> 1))) & 15) | (((blk[64 + l] >> (2 * ib)) & 3) << 4);
+                w[l] = h16_mul_ref(h16_int(q - 32), l < 16 ? A0 : A1);   // q - 32 exact in fp16, one rounding of the product
+            }
+        } else {
+            const uint8_t* blk = row + (size_t) b * bb;
+            const uint16_t D = rd16(blk);
+            for (int l = 0; l < 32; ++l) {
+                if (type == T_Q8_0) w[l] = h16_mul_ref(h16_int((int8_t) blk[2 + l]), D);
+                else if (type == T_IQ4_NL) w[l] = h16_mul_ref(h16_int(KV_IQ4NL[(l < 16 ? blk[2 + l] : blk[2 + l - 16] >> 4) & 15]), D);
+                else {
+                    uint32_t qh;
+                    std::memcpy(&qh, blk + 4, 4);
+                    const int q = ((l < 16 ? blk[8 + l] : blk[8 + l - 16] >> 4) & 15) | (int) (((qh >> l) & 1u) << 4);
+                    w[l] = f16_fma_ref(h16_int(q), D, rd16(blk + 2));
+                }
             }
         }
         const uint16_t* hr = h + (size_t) b * 32;
@@ -1022,6 +1045,49 @@ FNX_CPUX_SIMD void dn16_exact(const uint8_t* const* rp, int n, int nt, const flo
     _mm_setcsr(rn);
     for (int k = 0; k < nt; ++k) _mm256_storeu_ps(res + 16 * k, acc[k][0]), _mm256_storeu_ps(res + 16 * k + 8, acc[k][1]);
 }
+// 16 down rows of Q6_K half blocks (Qwen4-35B's down experts of layers 16-39; [ql 64 | qh 32 | scales 8 | d], 4 runs a block) of n values
+// times nt rows of h: res[k * 16 + r]. A run's weights fp16((q - 32) fp16(d sc)), its first 16 values with scale 2 ib, the others 2 ib + 1
+// (kq_finish<46>): d sc is exact in fp32 and rounded once, q - 32 is exact, and their product is exact in fp32 before its one rounding
+FNX_CPUX_SIMD void dn16_exact_q6kh(const uint8_t* const* rp, int n, int nt, const float* const* h, float* res) {
+    const uint8_t* off = tr_off();
+    const __m256i m4 = _mm256_set1_epi8(0x0F), m2 = _mm256_set1_epi8(0x03);
+    const __m256 c32 = _mm256_set1_ps(32.0f);
+    alignas(32) float A0[16], A1[16];
+    alignas(32) uint8_t tb[2][256];
+    __m256 W[64][2], acc[16][2];
+    const unsigned rn = _mm_getcsr(), rz = rn | _MM_ROUND_TOWARD_ZERO;   // as gu16_exact
+    _mm_setcsr(rz);
+    for (int k = 0; k < nt; ++k) acc[k][0] = acc[k][1] = _mm256_setzero_ps();
+    const int nb = n / 32;
+    for (int b = 0; b < nb; ++b) {
+        const int g = b >> 2, ib = b & 3;
+        const __m128i nsh = _mm_cvtsi32_si128(4 * (ib >> 1)), hsh = _mm_cvtsi32_si128(2 * ib);
+        __m256 (*Wb)[2] = W + 32 * (b & 1);
+        for (int hh = 0; hh < 2; ++hh) {
+            __m256i v[8];
+            for (int r = 0; r < 8; ++r) {
+                const int rr = 8 * hh + r;
+                const uint8_t* blk = rp[rr] + (size_t) g * 106;
+                const float d = half_s(blk + 104);
+                A0[rr] = d * (float) (int8_t) blk[96 + 2 * ib];
+                A1[rr] = d * (float) (int8_t) blk[97 + 2 * ib];
+                const __m256i lo = _mm256_and_si256(_mm256_srl_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32 * (ib & 1))), nsh), m4);
+                const __m256i hi = _mm256_and_si256(_mm256_srl_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 64)), hsh), m2);
+                v[r] = _mm256_or_si256(lo, _mm256_slli_epi16(hi, 4));   // q, 0-63 (the shifts stay inside each byte)
+            }
+            tr8x32(v, tb[hh]);
+        }
+        const __m256 a0[2] = {rn16(_mm256_load_ps(A0)), rn16(_mm256_load_ps(A0 + 8))}, a1[2] = {rn16(_mm256_load_ps(A1)), rn16(_mm256_load_ps(A1 + 8))};
+        for (int l = 0; l < 32; ++l) {
+            Wb[l][0] = rn16(_mm256_mul_ps(_mm256_sub_ps(codes8(tb[0] + off[l], false), c32), l < 16 ? a0[0] : a1[0]));
+            Wb[l][1] = rn16(_mm256_mul_ps(_mm256_sub_ps(codes8(tb[1] + off[l], false), c32), l < 16 ? a0[1] : a1[1]));
+        }
+        if (b & 1) runs(W, h, (b - 1) * 32, nt, 2, acc, rn, rz);   // the runs two at a time, a last odd one alone
+        else if (b == nb - 1) runs(W, h, b * 32, nt, 1, acc, rn, rz);
+    }
+    _mm_setcsr(rn);
+    for (int k = 0; k < nt; ++k) _mm256_storeu_ps(res + 16 * k, acc[k][0]), _mm256_storeu_ps(res + 16 * k + 8, acc[k][1]);
+}
 // rows [r0, r1) of the expert's 2 ffs gate|up rows (the gate rows, then the up rows), 16 at a time (a last short group repeats its last row)
 FNX_CPUX_SIMD void gu_rows_exact_simd(const Work& w, const Expert& e, int r0, int r1) {
     const size_t rb = row_bytes(w.gu_type, w.N);
@@ -1047,6 +1113,8 @@ FNX_CPUX_SIMD void down_chunk_exact_simd(const Work& w, const Expert& e, int i0,
         for (int r = 0; r < 16; ++r) rp[r] = e.dn + (size_t) std::min(i + r, i1 - 1) * rb;
         if (w.dn_type == T_Q5_1) dn16_exact<7>(rp, w.ffs, e.n, h, res);
         else if (w.dn_type == T_Q8_0) dn16_exact<8>(rp, w.ffs, e.n, h, res);
+        else if (w.dn_type == T_Q5_K) gu16_exact<true>(rp, w.ffs, 1, e.n, h, res);   // a Q5_K row's steps, one lane (p100_rows_lanes_kq)
+        else if (w.dn_type == T_Q6_KH) dn16_exact_q6kh(rp, w.ffs, e.n, h, res);
         else dn16_exact<20>(rp, w.ffs, e.n, h, res);
         for (int k = 0; k < e.n; ++k)
             for (int r = 0; r < 16 && i + r < i1; ++r) e.out[(size_t) k * w.out_stride + i + r] = res[16 * k + r];
