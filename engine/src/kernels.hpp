@@ -225,6 +225,11 @@ void set_prompt_rows(int rows);
 void qsa_index(const float* y, const float* qn, const float* kn, uint16_t* ring, uint16_t* pooled, const KvPages& g, float* q, const int* pos0, int T,
                float eps, Rope base, void* st);
 // the scores and the selection of rows whose query is in q
+// FNX_PF_SEL_SPLIT: a group's selection for every card (qsa_select with card -1) split into this card's cells and the other card's mailbox
+// rows (u64 words: qsa_mb_words() a row), and the other card's rows from this card's mailbox into its cells
+void qsa_sel_split(const int* full, const int* nfull, int T, const int* pos0, int card, int* cells, int* n_cells, void* peer_mb, unsigned tag, void* st);
+void qsa_sel_recv(const void* mb, int T, const int* pos0, int card, int* cells, int* n_cells, unsigned tag, unsigned* err, void* st);
+size_t qsa_mb_words();
 void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T,
                 int card, void* st);
 // the same with the decode path's scores (qsa's), for a batched window's T rows of their own lanes (lr)
