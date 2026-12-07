@@ -64,7 +64,14 @@ void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int
 // hc_blocks()) that needs every one of them resident: nothing else may run beside it. err: bit 4 set when its barrier
 // timed out.
 size_t hc_scratch_floats(int T);
-int hc_blocks();    // the read's blocks of work; a card with fewer SMs runs them on one block per SM
+int hc_blocks();
+void qsa_set_cm(unsigned* cm);   // FNX_QSA_SEL=2: the card's chunk-maxima buffer, MAXT * qsa_cm_words() words (on the card)
+int qsa_cm_words();
+int qsa_sel_mode();              // FNX_QSA_SEL (0, 1 or 2)
+int qsa_deep_min_pos();          // FNX_QSA_SEL=2: the position from which a window's rows take the chunk path
+void qsa_set_deep(bool deep);    // FNX_QSA_SEL=2: the windows about to be captured reach it (the engine; part of a window graph's key)
+void qsa_set_cm_test();
+void qsa_sel_stats(bool print);   // FNX_QSA_SELSTAT=1: false at the engine's start (on), true at its end (stderr); the current card          // FNX_QSA_SELTEST=1: FNX_QSA_SEL=2 against 1 on made-up scores (stderr)    // the read's blocks of work; a card with fewer SMs runs them on one block per SM
 // sizes the read's grid to the current card (before its first hc_read or hc_preset_barrier) and zeroes the barrier
 // counter of scratch, the card's one hc scratch (the counter counts in generations of the grid it ran with); returns the
 // grid. cap > 0: at most cap blocks, as a card with that many SMs would run (kbench)

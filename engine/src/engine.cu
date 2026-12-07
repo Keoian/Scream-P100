@@ -390,6 +390,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->qsa_scores = dalloc<float>((size_t) MAXT * (max_ctx / 4));
         b->qsa_cells = dalloc<int>((size_t) MAXT * qsa_maxsel());
         b->qsa_ncells = dalloc<int>(MAXT);
+        if (env_int("FNX_QSA_SEL", 0) == 2) qsa_set_cm(dalloc<unsigned>((size_t) MAXT * qsa_cm_words()));
+        if (env_int("FNX_QSA_SELTEST", 0)) qsa_set_cm_test();
+        qsa_sel_stats(false);
         const size_t snap_floats = (size_t) (MAXT - 1) * w.nv() * HS * HS;
         int n_rec = 0;
         for (int l = 0; l < NL; ++l) n_rec += is_attn(l) ? 0 : 1;
@@ -1318,6 +1321,12 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
     for (int l : lanes) k.push_back(cb_[0]->lanes[(size_t) l].mrope != nullptr);
     k.push_back(cache_live());
     k.push_back(noc_gen());   // FNX_NOC_FILE: a new mode, new graphs
+    // FNX_QSA_SEL=2: the windows reach the chunk path's depth (a graph a side; without the switch always 0, the key as before)
+    bool deep = false;
+    if (qsa_sel_mode() == 2)
+        for (int l : lanes) deep = deep || (l == cur_ ? pos_ : lanes_[(size_t) l].pos) + MAXT >= qsa_deep_min_pos();
+    qsa_set_deep(deep);
+    k.push_back(deep ? 1 : 0);
     return k;
 }
 
