@@ -429,6 +429,7 @@ private:
     bool d2_block_start(int anchor);   // d2_block()'s two halves: queued on the cards' drafter streams, then fetched
     bool d2_block_wait();
     void d2_pf_begin(int n_tokens);
+    void d2_pf_warm();   // at d2_attach: the taps' product for every row count, so a read never loads a kernel (prefill.cu)
     void d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, int nrows, void* st);
     void d2_pf_finish();
 #endif

@@ -1542,6 +1542,33 @@ void Engine::d2_pf_begin(int n_tokens) {
     d2.pf_from = std::max(pos_, end - D2WIN), d2.pf_to = end;
     for (auto& h : d2.pf_have) h.clear();
 }
+// a tap's product for n rows: fc's block of the layer (f16 in p.wh, nr of its rows) . the rows' f16 (ph16), summed in f32 into ptmp
+static void d2_pf_gemm(Engine::Pf& p, int nr, int n, const uint16_t* ph16, float* ptmp) {
+    // summed in f32 (the prompt path's own products sum in f16 with FNX_PF_F16ACC: over 2048 terms that left these rows a cosine
+    // of 0.98 to the ones a window makes, w51)
+    const float one = 1.0f, zero = 0.0f;
+    ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n, N, &one, p.wh, CUDA_R_16F, N, reinterpret_cast<const __half*>(ph16), CUDA_R_16F, N, &zero,
+                     ptmp, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dflash2: gemm");
+}
+// At load: the tap's product once for every row count it can take (1..D2WIN), on every card. It is the prompt path's only product with
+// f32 sums, the one cuBLAS hands to cuBLASLt, whose kernels CUDA loads when first used (CUDA_MODULE_LOADING's default, LAZY); a narrow
+// tap at the window's edge picked a split-K kernel no earlier product had used, and a load in the middle of a read waits for the card's
+// streams to drain. Loading them all here leaves no first use for a read; the values a read computes are the same
+void Engine::d2_pf_warm() {
+    if (pf_.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int slice = (int) std::min<size_t>(N, PF_WH / N / 128 * 128);
+    for (int c = 0; c < NCARD; ++c) {
+        ckc(cudaSetDevice(cb_[(size_t) c]->dev), "set");
+        Pf& p = *pf_[(size_t) c];
+        const D2Card& d = d2_->cards[(size_t) c];
+        for (int r0 = 0; r0 < N; r0 += slice)
+            for (int n = 1; n <= D2WIN; ++n) d2_pf_gemm(p, std::min(slice, N - r0), n, d.ph16, d.ptmp + r0);
+    }
+    for (CardBuf* b : cb_) ckc(cudaSetDevice(b->dev), "set"), ckc(cudaStreamSynchronize(b->st), "dflash2: warm-up sync");
+    std::fprintf(stderr, "fnx: dflash2: the prompt taps' product for 1..%d rows on every card, in %.1f s\n", D2WIN,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
 void Engine::d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, int nrows, void* st) {
     Dflash2& d2 = *d2_;
     const int k = d2.tap_of[l];
@@ -1557,11 +1584,7 @@ void Engine::d2_pf_tap(int c, Pf& p, int l, const float* mixed, int pos_first, i
     for (int r0 = 0; r0 < N; r0 += slice) {
         const int nr = std::min(slice, N - r0);
         k_q8s_f16<<<grid_for((size_t) nr * N), 256, 0, s>>>(w.q + (size_t) r0 * N, w.d + (size_t) r0 * N / 32, (size_t) nr * N, p.wh);
-        // summed in f32 (the prompt path's own products sum in f16 with FNX_PF_F16ACC: over 2048 terms that left these rows a cosine
-        // of 0.98 to the ones a window makes, w51)
-        const float one = 1.0f, zero = 0.0f;
-        ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, n, N, &one, p.wh, CUDA_R_16F, N, reinterpret_cast<const __half*>(d.ph16), CUDA_R_16F, N, &zero,
-                         d.ptmp + r0, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dflash2: gemm");
+        d2_pf_gemm(p, nr, n, d.ph16, d.ptmp + r0);
     }
     d2_acc(d.pcx + (size_t) (a - d2.pf_from) * N, d.ptmp, (size_t) n * N, k > 0, s);
     if (k == 0) d2.pf_have[c].push_back({a - d2.pf_from, a - d2.pf_from + n});
@@ -1846,13 +1869,17 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                        L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, mx + (size_t) r0 * N, p.inj_a + (size_t) r0 * HC,
                                        nr, s, C);
                         ckc(cudaEventRecord(p.ev_hcd[j], s), "hc read done");
+#if FNX_Q35
+                        // the DFlash 2 drafter's context: this layer's mixed input, the rows this card read. Issued before the gather: its
+                        // product (a few rows wide at the drafter window's edge) can be cuBLAS's first use of a kernel, and CUDA's lazy
+                        // loading then waits for this card's streams to drain, which never happens once ag_st waits for the other card's
+                        // rows that this thread has yet to issue (a 942k prompt stopped at 933,888 that way). s runs the same work in the
+                        // same order either way: the gather waits for ev_hcd, recorded before the tap
+                        if (d2_ && nr > 0) d2_pf_tap(c, p, l, mx + (size_t) r0 * N, pos0[(size_t) j] + r0, nr, s);
+#endif
                         ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hcd[j], 0), "gather after the hc read");
                         pf_gather(p, c, mx, N, C, p.ag_st);
                         ckc(cudaEventRecord(p.ev_agd[j], p.ag_st), "gather done");
-#if FNX_Q35
-                        if (d2_ && nr > 0)   // the DFlash 2 drafter's context: this layer's mixed input, the rows this card read
-                            d2_pf_tap(c, p, l, mx + (size_t) r0 * N, pos0[(size_t) j] + r0, nr, s);
-#endif
                     } else {
                         pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, mx,
                                    p.inj_a, C, s);
