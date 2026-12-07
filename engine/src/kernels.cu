@@ -1571,6 +1571,15 @@ void qsa_select(const float* q, const uint16_t* pooled, const KvPages& g, float*
     qsa_select_rows(scores, cells, n_cells, max_pools, pos0, T, card, s);
     ck_launch("qsa_select");
 }
+void qsa_sel_split(const int* full, const int* nfull, int T, const int* pos0, int card, int* cells, int* n_cells, void* peer_mb, unsigned tag, void* st) {
+    k_sel_split<<<T, QSA_TOP, 0, (cudaStream_t) st>>>(full, nfull, pos0, card, cells, n_cells, (unsigned long long*) peer_mb, tag);
+    ck_launch("qsa_sel_split");
+}
+void qsa_sel_recv(const void* mb, int T, const int* pos0, int card, int* cells, int* n_cells, unsigned tag, unsigned* err, void* st) {
+    k_sel_recv<<<T, 256, 0, (cudaStream_t) st>>>((const unsigned long long*) mb, pos0, card, cells, n_cells, tag, err);
+    ck_launch("qsa_sel_recv");
+}
+size_t qsa_mb_words() { return QSA_MBW; }
 
 void qsa_select_lanes(const float* q, const uint16_t* pooled, const KvPages& g, float* scores, int* cells, int* n_cells, int max_pools,
                       const LaneRows& lr, int T, int card, void* st) {

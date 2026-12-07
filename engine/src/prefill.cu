@@ -478,6 +478,13 @@ struct Engine::Pf {
     int *cells, *ncells;
     float* scores;                    // QSA scores of a group's rows
     int qsa_pf_rows = 256;            // a group's rows for QSA's block selection (FNX_PF_QSA_ROWS, a multiple of MAXT)
+    // FNX_PF_SEL_SPLIT=1: each card scores and selects half of a group's rows for both cards; the other card's blocks go to its mailbox
+    // (pinned host rows, two sets by tag parity: smb this card's, snmb the other card's). From FNX_PF_SEL_SPLIT_MIN positions on (default 131072)
+    bool sel_split = false;
+    int sel_min = 131072;
+    unsigned sel_seq = 0;
+    unsigned long long *smb[2] = {}, *snmb[2] = {};
+    int *sfull = nullptr, *snfull = nullptr;
     float *ple_emb, *ple_key, *ple_val, *ple_tmp;
     int* ctl;                         // [1 + chunk rows / MAXT][2]: the chunk's (position, tag), then each group's
     Ring ring;
@@ -747,6 +754,24 @@ __global__ void k_pfr_addend(float* __restrict__ x, const float* __restrict__ pa
 
 // the sum of x (C rows of N) over the cards on card g, one way round (each card's link is busy both ways already: it
 // sends to g + 1 while it takes from g - 1; measured, the other direction at once halves both)
+// FNX_PF_SEL_SPLIT: a group's QSA selection with its rows halved between the two cards (this card selects half `card` for both cards,
+// sends the other card's blocks to its mailbox and takes the other half's from its own). The same cells as each card selecting every row.
+// false (and nothing done): not split here (off, a group of a size that does not halve into whole MAXT groups, or above sel_min's depth)
+bool pf_sel_split(Engine::Pf& p, const uint16_t* pooled, const KvPages& pg, int card, int max_pools, int r0, int Tg, int pos_host, unsigned* err,
+                  cudaStream_t s) {
+    if (NCARD != 2 || !p.sel_split || Tg % (2 * MAXT) != 0 || pos_host + Tg < p.sel_min) return false;
+    const int h = Tg / 2, rm = r0 + card * h, rt = r0 + (1 - card) * h;
+    const unsigned tag = ++p.sel_seq;   // both cards make the same calls in the same order
+    const int set = (int) (tag & 1u);
+    const size_t mw = qsa_mb_words();
+    const int* cm = p.ctl + 2 + 2 * (rm / MAXT);
+    const int* ct = p.ctl + 2 + 2 * (rt / MAXT);
+    qsa_select(p.qidx + (size_t) rm * 512, pooled, pg, p.scores, p.sfull, p.snfull, max_pools, cm, h, -1, s);
+    qsa_sel_split(p.sfull, p.snfull, h, cm, card, p.cells + (size_t) rm * qsa_maxsel(), p.ncells + rm, p.snmb[set] + (size_t) rm * mw, tag, s);
+    qsa_sel_recv(p.smb[set] + (size_t) rt * mw, h, ct, card, p.cells + (size_t) rt * qsa_maxsel(), p.ncells + rt, tag, err, s);
+    return true;
+}
+
 void pf_ring(Engine::Pf& p, int g, float* x, int C, const RingMoe* m, unsigned* err, cudaStream_t s, bool rs_only = false) {
     const unsigned seq = ++p.seq;
     if (m) k_pfr_addend<<<grid_for((size_t) C * N), 256, 0, s>>>(x, m->part, m->topw, m->logits, C, m->lat);
@@ -981,6 +1006,9 @@ void Engine::prefill_alloc() {
         pf_card_bytes = 0;
         pf_carve = pf_lend_ ? &pf_ranges_[(size_t) c] : nullptr;
         Pf* p = new Pf;
+        p->sel_split = NCARD == 2 && env_int("FNX_PF_SEL_SPLIT", 0) != 0;
+        p->sel_min = (int) env_int("FNX_PF_SEL_SPLIT_MIN", 131072);
+        if (p->sel_split && c == 0) std::fprintf(stderr, "fnx: FNX_PF_SEL_SPLIT: prompt groups' QSA selection halved between the cards from %d positions on\n", p->sel_min);
         ckb(cublasCreate(&p->blas), "create");
         {
             const int d = current_card();
@@ -1025,6 +1053,10 @@ void Engine::prefill_alloc() {
                 p->qsa_pf_rows = (int) v;
             }
             p->scores = a.take<float>((size_t) std::max(attn_rows(), p->qsa_pf_rows) * (max_ctx_ / 4));
+            if (p->sel_split) {
+                p->sfull = a.take<int>((size_t) (p->qsa_pf_rows / 2) * qsa_maxsel());
+                p->snfull = a.take<int>(p->qsa_pf_rows / 2);
+            }
             p->apart[0] = a.take<float>(NCARD * attn_prompt_block_floats(pf_c_));
             if (p100_attn_on() && kv_q8()) p->pa_scratch = a.take<float>(p100_attn_scratch_floats());
         };
@@ -1188,6 +1220,8 @@ void Engine::prefill_alloc() {
             for (int k = 0; k < 2; ++k) p->lhb[k] = hpalloc<__half>((size_t) pf_c_ * LAT_HW);
             p->lflags = hpalloc<unsigned>(4);
         }
+        if (p->sel_split)   // FNX_PF_SEL_SPLIT: the mailboxes (a chunk's rows, two sets)
+            for (int k = 0; k < 2; ++k) p->smb[k] = hpalloc<unsigned long long>((size_t) pf_c_ * qsa_mb_words());
         // FNX_PF_SP (idea 58, sp_patch.py): a second mixed, the gathers' host rows (half a chunk of rows of D, two sets), flags, stream
         if (env_int("FNX_PF_SP", 0) != 0 && NCARD == 2 && p->overlap && !p->ring_sm) {
             p->sp = true;
@@ -1262,6 +1296,8 @@ void Engine::prefill_alloc() {
             for (int k = 0; k < 2; ++k) pf_[c]->lnhb[k] = pf_[(c + 1) % NCARD]->lhb[k];
             pf_[c]->lnflags = pf_[(c + 1) % NCARD]->lflags;
         }
+    for (int c = 0; c < NCARD; ++c)   // FNX_PF_SEL_SPLIT: each card's selections for the other card land in the other card's mailbox
+        for (int k = 0; k < 2; ++k) pf_[c]->snmb[k] = pf_[(c + 1) % NCARD]->smb[k];
     for (int c = 0; c < NCARD; ++c) {   // FNX_PF_SP: each card's gathers land in the other card's host rows
         Pf& p = *pf_[c];
         const Pf& n = *pf_[(c + 1) % NCARD];
@@ -1864,8 +1900,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                         for (int g = 0; g * AR < C; ++g) {
                             const int q0 = g * AR, Tg = std::min(AR, C - q0);
                             const int* gctl = p.ctl + 2 + 2 * (q0 / MAXT);
-                            qsa_select(p.qidx + (size_t) q0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) q0 * qsa_maxsel(),
-                                       p.ncells + q0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                            if (!pf_sel_split(p, b.qsa_pooled[l], b.pg, b.att_ring.card, max_ctx_ / 4, q0, Tg, pos0[(size_t) j] + q0, b.ring.err, s))
+                                qsa_select(p.qidx + (size_t) q0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) q0 * qsa_maxsel(),
+                                           p.ncells + q0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                             if (!p.attn_dec) continue;
                             attn(p.qg + (size_t) q0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) q0 * w.nq * HD, b.att_ring,
                                  (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) q0 * qsa_maxsel(),
@@ -2095,8 +2132,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     for (int g = 0; g * AR < C; ++g) {
                         const int r0 = g * AR, Tg = std::min(AR, C - r0);
                         const int* gctl = p.ctl + 2 + 2 * (r0 / MAXT);
-                        qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
-                                   p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
+                        if (!pf_sel_split(p, b.qsa_pooled[l], b.pg, b.att_ring.card, max_ctx_ / 4, r0, Tg, pos0[(size_t) j] + r0, b.ring.err, s))
+                            qsa_select(p.qidx + (size_t) r0 * 512, b.qsa_pooled[l], b.pg, p.scores, p.cells + (size_t) r0 * qsa_maxsel(),
+                                       p.ncells + r0, max_ctx_ / 4, gctl, Tg, b.att_ring.card, s);
                         if (!p.attn_dec) continue;
                         attn(p.qg + (size_t) r0 * NQH * 2 * HD, b.kc[l], b.vc[l], b.pg, p.att + (size_t) r0 * w.nq * HD, b.att_ring,
                              (const unsigned*) (gctl + 1), 128 + l, gctl, Tg, b.att_part, s, p.cells + (size_t) r0 * qsa_maxsel(),
