@@ -668,6 +668,7 @@ void Engine::d2_attach(Dflash2& d2) {
         ck(cudaSetDevice(d.dev), "set");
         if (!d.logits) d.logits = dnew<float>(d, (size_t) D2BLK * std::max(1, mtp_->cards[(size_t) c].dv1 - mtp_->cards[(size_t) c].dv0));
     }
+    d2_pf_warm();
 }
 
 // in a window's layers, around layer l's hc read on card c (phase 0 before it, 1 after): the layer's input rows through fc's block for
