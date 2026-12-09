@@ -312,10 +312,12 @@ if strata_ok; then
   [ "$head" = "$STRATA_COMMIT" ] || die "$STRATA is at $head, not Strata $STRATA_TAG ($STRATA_COMMIT)"
 fi
 # Qwen4-35B-A3B's chat template and reasoning-effort words in Strata's server (engine-q35/serve_qwen4.py: behind the config's
-# "family": "qwen4", so the same checkout still serves Flash-Next as before), its pre-tokenizer in the picture encoder,
-# logit_bias in q4e's batch slots, and a batch read refused for room waits instead of a 503
+# "family": "qwen4", so the same checkout still serves Flash-Next as before), its tool calls and think ends in the parser,
+# its pre-tokenizer in the picture encoder, logit_bias in q4e's batch slots, and a batch read refused for room waits
+# instead of a 503
 if [ "$MODEL" = qwen4_35b ]; then
-  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h" &&
+  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs _QWEN4_PARSER "$STRATA/serve/frontend.py" &&
+     grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h" &&
      grep -qs 'get("engine") != "q4e"' "$STRATA/serve/logit_bias.py" && grep -qs "has nowhere to go" "$STRATA/serve/server.py"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
