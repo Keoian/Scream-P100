@@ -258,7 +258,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     live_.used = ++cache_->clock;
     st.prompt_tokens = n;
     st.reused = (int) at;
-    // the rest, with a checkpoint at the prompt's last message boundary and at keep=N; a prompt read from the start
+    // the rest, with a checkpoint at the prompt's last message boundary and at each keep=N[,M...]; a prompt read from the start
     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
     std::vector<size_t> cps;
     if (caching) {
@@ -267,7 +267,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 cps.push_back(i);
                 break;
             }
-        if (hints.keep > (int) at && (size_t) hints.keep < body) cps.push_back((size_t) hints.keep);
+        for (int k : hints.keeps)
+            if (k > (int) at && (size_t) k < body) cps.push_back((size_t) k);
     }
     size_t root = 0;
     if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))

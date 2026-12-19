@@ -305,7 +305,10 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             r.s.seed = std::stoull(v);
         }
         else if (k == "logit_bias") r.s.bias = parse_bias(cmd, v, vocab);
-        else if (k == "keep") r.hints.keep = field_int(cmd, k, v);
+        else if (k == "keep") {   // keep=N[,M...]: Strata looks for this error text ("keep=N,M") in the binary before it sends a list
+            for (const std::string& h : split_commas(v)) r.hints.keeps.push_back(field_int(cmd, k, h));
+            if (r.hints.keeps.size() > 16) throw std::runtime_error(cmd + ": keep= takes at most 16 positions (keep=N,M,...)");
+        }
         else if (k == "ckpt") {
             if (v != "0" && v != "1") throw std::runtime_error(cmd + ": ckpt=" + v + " is not 0 or 1");
             r.hints.cache = v == "1";
