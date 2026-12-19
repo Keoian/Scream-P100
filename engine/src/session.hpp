@@ -71,7 +71,8 @@ struct GenStats {
 
 // a prompt's cache hints (Strata's GEN keys)
 struct ReadHints {
-    int keep = -1;       // keep=N: a checkpoint where the trailing late notes start
+    std::vector<int> keeps;   // keep=N[,M...]: checkpoints at these prompt positions (Strata: the end of the system prompt and
+                              // tools, the start of the last user message, the end of the last cache_control block)
     bool cache = true;   // ckpt=0: a one-off request (no checkpoints, nothing parked for it)
     std::vector<Engine::Image> images;   // the prompt's images (Engine::set_images), their rows alive through the read
 };
