@@ -261,6 +261,14 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     // the rest, with a checkpoint at the prompt's last message boundary and at each keep=N[,M...]; a prompt read from the start
     // also leaves its first message (the system prompt, with the tools) parked as a conversation of its own
     std::vector<size_t> cps;
+    if (caching) {   // where the first message after the system prompt starts: its checkpoint (keep= from Strata) stays
+        live_.keep_len = 0;
+        for (size_t i = 1; i + 1 < body; ++i)
+            if (prompt[i] == turn_ && prompt[i + 1] != ROLE_SYSTEM && prompt[i + 1] != ROLE_DEVELOPER) {
+                live_.keep_len = i;
+                break;
+            }
+    }
     if (caching) {
         for (size_t i = body; i-- > at + 1;)
             if (prompt[i] == turn_) {
@@ -332,7 +340,11 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
 void Session::checkpoint(Conv& c) {
     static const size_t keep = (size_t) std::max(1LL, (long long) env_int("FNX_CKPTS", (long long) MAX_CKPTS));
     c.ckpts.push_back(e_.save_state(false));
-    while (c.ckpts.size() > keep) c.ckpts.erase(c.ckpts.begin());
+    while (c.ckpts.size() > keep) {   // the shortest first, but not the one at keep_len (the system prompt's end)
+        size_t i = 0;
+        while (i + 1 < c.ckpts.size() && c.keep_len && c.ckpts[i]->tokens.size() == c.keep_len) ++i;
+        c.ckpts.erase(c.ckpts.begin() + (long) i);
+    }
 }
 
 size_t Session::bytes_held() const {
@@ -367,6 +379,7 @@ void Session::park_live_(size_t held) {
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);
     c.ckpts = live_.ckpts;
+    c.keep_len = live_.keep_len;
     c.len = hist.size();
     c.used = live_.used;
     cache_->parked.push_back(std::move(c));

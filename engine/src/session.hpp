@@ -90,6 +90,10 @@ struct CachedConv {
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
+    // the checkpoint at this length outlives FNX_CKPTS (the count kept): where the first message after the system
+    // prompt starts, so a new conversation with the same system prompt (a new Claude Code session's first auto-mode
+    // check) can still start from it after many turns of this one.  0: none
+    size_t keep_len = 0;
 };
 // the parked conversations of one engine, shared by its sessions: a conversation parked from one lane can come back on
 // another
