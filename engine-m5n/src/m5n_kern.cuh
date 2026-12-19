@@ -11,6 +11,10 @@
 
 namespace m5n {
 
+#ifndef M5N_P5000
+#define M5N_P5000 0   // build.sh --p5000: the Quadro P5000 (sm_61) path and its opt-in DP4A kernels
+#endif
+
 // ------------------------------------------------------------------ the model's shapes (checked against the GGUF at load)
 constexpr int N = 3072;                 // the embedding
 constexpr int HCS = 3;                  // HC streams

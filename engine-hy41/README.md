@@ -81,6 +81,44 @@ serve/run_server.sh --port 8080 -c 64k --model /data/hy41
 The server speaks the model's own template: thinking (`reasoning_effort`: `none` turns it off), tool calls, pictures (`image_url` parts with `data:` URLs), streaming, the
 usual sampling fields. It has no password: `--host` opens it to a network, so do that only on one you trust.
 
+## Quadro P5000 (sm_61)
+
+`bash build.sh --p5000` builds the P5000 engine (sm_61, `-DHY41_P5000=1`) in `build-p5000/hy41`; the default sm_60 build,
+its output name and its P100 bits are unchanged. `--p5000` skips the sm_60 sassfix step (the shared `sassfix.py` default
+and its sm_60 behavior are unchanged). New code is behind `#if HY41_P5000` (default 0); there is no runtime DP4A switch
+and no activation quantization. The prompt/expert kernels (`k_gm`, `k_ex`, `k_gm8`, `k_ex8`, `k_band_s`/`k_band_v`,
+`k_att_v`/`k_att_s`, `k_mh`, `k_mp`, `word_dot`/`strip_dot` and the drafter) widen FP16 weights and activations to f32
+shared tiles once per step and sum with `fmaf`; decode `mv1_rows` was already f32. Kernel benches on the P5000 validate
+the new paths: `mb_pf` dense ~3.2-3.7 TFLOPS and experts ~3.5-5.6 TFLOPS with relative error ~1.5e-4-4e-4; `mb_av`
+~3.7-5.5 TFLOPS, relative error ~2.1e-4; `mb_band` scores/weights/out relative error 2.8e-7/2.1e-4/2.0e-4 (P100 build
+1.7e-3/2.3e-4/1.1e-3); `mb_mv` k_mh gate T=8 dropped from ~772 us to 242-247 us on the P5000 and matches the f32 k_mv1
+within bench tolerance; `mb_p12` all shapes 0 wrong. Both P5000 and sm_60 builds compile. The P5000 build compiles the
+CPU expert kernels from `src/hy41_cpu_avx2.cpp` (AVX2/FMA/F16C, the same int4/int8 products, f32 accumulation and expert
+layout) instead of the AVX-512 `src/hy41_cpu.cpp`, so it starts on processors without AVX-512; the default sm_60 build
+still uses `hy41_cpu.cpp` and requires AVX-512 at run time. This host's page-lock limit is 200 GiB (`ulimit -Sl`/`-Hl`),
+enough for the 77 GB expert buffer.
+
+**Real Hy4.1 model.** The official 128 INT4 shards in `models/hy41` plus the 35.6 GB Engram GGUF
+(`Hy4.1-flash-Q4_K_M-00002-of-00002.gguf`) loaded on the P5000 build: 42 layers, 4.94 GiB each on the cards, 5728
+expert halves of 20992 in VRAM a card, 77 GB of experts in RAM (load ~8.6 min from this HDD). Because this host's CPU
+has no AVX-512, the sm_60 reference was a temporary local binary built with the AVX2 CPU object (not a committed build
+or default change); both ran the same three-run recipe sequentially:
+
+| Test | P5000 (sm_61) | sm_60+AVX2 | |
+|---|---:|---:|---|
+| 14 tokens, `chunk=32` | 0.521 s, 26.8 tok/s | 5.887 s, 2.4 tok/s | |
+| the same as windows of 1 | 81.5 ms/window | 468.1 ms/window | |
+| 512 tokens, `chunk=512` | 1.793 s, 285.5 tok/s | 62.135 s, 8.2 tok/s | |
+| the same as windows of 1 | 4.39 ms/window | 122.25 ms/window | |
+| 16 greedy tokens (`win=4 gen=16 --draft`) | 31.58 tok/s | 4.44 tok/s | identical 16 ids |
+
+The P5000 512-token chunk is ~35x faster and the drafted generation ~7x faster; both builds gave the same `ids:` line
+(`15434 259 4153 ...`), the same draft acceptance (4/4, 3/4, 1/2, 1/1, 1/1, 1/1) and the same "best 6 of 13" next-token
+count in windows of 4. Dumped against the sm_60 reference over the 14-token prompt: `attn_out` relative error 2.3e-3
+(layer 1) to 7.5e-2 (layer 39), mean 2.5e-2; `l_out` 2.9e-3 (layer 0) to 6.4e-2 (layer 41), mean 2.9e-2; logits KL
+mean 3.56e-3, worst 2.23e-2, same top-1 at 13 of 14 positions (the difference at position 3 is a near tie, 0.07 logit
+gap in the reference). The P100 (sm_60) build is unchanged.
+
 ## What it needs
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
 - **96 GB of RAM.** 77 GB of it is page-locked for the experts, and 8.9 GB for a quarter of the Engram table (below) if 4 GB stay free then. The picture encoder takes

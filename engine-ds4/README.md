@@ -91,6 +91,33 @@ took between 22.5 s (1,374 tok/s) and 27.4 s on the same day, 16,384 between 12.
 **What it needs:** about 115 GB of page-locked RAM for the experts, so **128 GB is the minimum** (measured with 147 GB; [with 128 GB](#other-machines) it runs when little else does), 232 GB of
 disk (244 with the drafter's files), and the CPU as above. Loading takes about 5 minutes from a SATA SSD.
 
+**Quadro P5000 (sm_61).** `bash build.sh --p5000` builds the P5000 engine (sm_61, `-DDS4_P5000=1`) in `build-p5000/ds4`;
+`MODEL=v41 bash build.sh --p5000` builds V4.1 in `build-p5000/ds41`. The default sm_60 build, its output names and its
+P100 bits are unchanged. New code is behind `#if DS4_P5000` (default 0); there is no runtime DP4A switch and no activation
+quantization: the hot prompt/expert `tile_run`/`tile8` paths widen weights and activations once per step into f32 shared
+tiles and sum with `fmaf`, and the remaining f16-pair arithmetic uses f32 `p5_*` helpers with the P100's f16 storage
+layouts. On synthetic tiny models (6 layers V4 / 9 layers V4.1, 16 experts, 4,096 vocabulary, 16 tokens) the P5000 and
+sm_60 builds choose the same top-1 at 16/16 positions: logits KL mean 1.8e-6 / 9.1e-7, worst 3.7e-6 / 2.3e-6;
+`result_norm` relative error mean 1.2e-3 / 7.3e-4; reading 16 tokens takes 0.13 s against 0.27 s (V4) and 0.27 s against
+0.65 s (V4.1).
+
+**Real V4 Flash (`UD-Q2_K_XL`, 43 layers, 256 experts, 129,280 vocabulary).** On this host (two P5000, 16-core
+Threadripper, 200 GiB memlock) the P5000 build loaded 93.2 GB page-locked in 13.2 s (the whole load took ~33 s) and ran
+the same 13- and 512-token prompts against the sm_60 build:
+
+| Test | P5000 (sm_61) | sm_60 | |
+|---|---:|---:|---|
+| 13 tokens, `chunk=32` | 0.87 s, 14.9 tok/s | 6.49 s, 2.0 tok/s | next token 795 both |
+| 512 tokens, `chunk=512` | 2.75 s, 186.3 tok/s | 72.94 s, 7.0 tok/s | next token 305 both |
+| 16 greedy tokens (`gen=16 win=4`) | 21.56 tok/s | 9.27 tok/s | same 16 ids |
+| the same with MTP drafter (`mtp=1`) | 23.34 tok/s | 8.68 tok/s | same 16 ids |
+
+The 512-token chunk is ~26x faster on the P5000. Logits at the 13 prompt positions: KL mean 3.55e-3, worst 1.35e-2;
+same top-1 at 12 of 13 positions (the one difference is a near tie); layer outputs differ at 2-4e-3 relative in the
+early layers and up to ~1e-1 in later ones, the expected f32-vs-f16 rounding difference (`attn_norm-0` is bit-identical).
+The real V4.1 files are not present in `models/ds41` yet, so V4.1 has only the synthetic-model check above. The 200 GiB
+memlock holds one model at a time (ds4's ~115 GB or hy41's 77 GB), not both together. The P100 (sm_60) build is unchanged.
+
 ```bash
 MODEL=v41 ARCH=sm_60 bash build.sh        # the engine: ./ds41 (one program a model)
 # the tokenizer as below, but with llama.cpp from 23 Dec 2026 or later (00756de)

@@ -296,7 +296,7 @@ __global__ void __launch_bounds__(64, 4) k_idx_score41(const __half* __restrict_
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) acc[i][j] = __hfma2(as_h2(x[i]), as_h2(y[j]), acc[i][j]);
+                    for (int j = 0; j < 8; ++j) acc[i][j] = p5_hfma2(as_h2(x[i]), as_h2(y[j]), acc[i][j]);
             }
         }
 #pragma unroll
@@ -436,8 +436,8 @@ template <int TY> __device__ __forceinline__ uint4 mags41(const uint4* cb, const
         const uint2 e = ((const uint2*) cb)[u.code(l)];
         const uint4 g = signs8((u.a >> (8 * l)) & 255);
         const __half2 o = as_h2(0xe400e400u);   // a byte v as f16 by its bits: 0x6400 | v is 1024 + v
-        return make_uint4(as_u32(__hadd2(as_h2((e.x & 0x00ff00ffu) | 0x64006400u), o)) ^ g.x, as_u32(__hadd2(as_h2(((e.x >> 8) & 0x00ff00ffu) | 0x64006400u), o)) ^ g.y,
-                          as_u32(__hadd2(as_h2((e.y & 0x00ff00ffu) | 0x64006400u), o)) ^ g.z, as_u32(__hadd2(as_h2(((e.y >> 8) & 0x00ff00ffu) | 0x64006400u), o)) ^ g.w);
+        return make_uint4(as_u32(p5_hadd2(as_h2((e.x & 0x00ff00ffu) | 0x64006400u), o)) ^ g.x, as_u32(p5_hadd2(as_h2(((e.x >> 8) & 0x00ff00ffu) | 0x64006400u), o)) ^ g.y,
+                          as_u32(p5_hadd2(as_h2((e.y & 0x00ff00ffu) | 0x64006400u), o)) ^ g.z, as_u32(p5_hadd2(as_h2(((e.y >> 8) & 0x00ff00ffu) | 0x64006400u), o)) ^ g.w);
     }
     const uint32_t q = (l < 2 ? u.c : u.c2) >> (16 * (l & 1));
     const uint4 m = cb[TY == TY_IQ2XS ? q & 511 : (uint32_t) u.code(l)], g = signs7(TY == TY_IQ2XS ? (q >> 9) & 127 : (u.a >> (7 * l)) & 127);
@@ -453,10 +453,10 @@ template <int TY> __device__ __forceinline__ void half41(const uint4* cb, const 
             const uint32_t p = ((const uint32_t*) cb)[u.code(l)];
             const __half2 o = as_h2(u.neg(l) ? 0xcc48cc48u : 0xcc38cc38u);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) w[4 * i + j] = as_u32(__hmul2(__hadd2(as_h2(((p >> (2 * j)) & 0x00c000c0u) | 0x4c004c00u), o), f));
+            for (int j = 0; j < 4; ++j) w[4 * i + j] = as_u32(p5_hmul2(p5_hadd2(as_h2(((p >> (2 * j)) & 0x00c000c0u) | 0x4c004c00u), o), f));
         } else {
             const uint4 m = mags41<TY>(cb, u, l);
-            w[4 * i] = as_u32(__hmul2(as_h2(m.x), f)), w[4 * i + 1] = as_u32(__hmul2(as_h2(m.y), f)), w[4 * i + 2] = as_u32(__hmul2(as_h2(m.z), f)), w[4 * i + 3] = as_u32(__hmul2(as_h2(m.w), f));
+            w[4 * i] = as_u32(p5_hmul2(as_h2(m.x), f)), w[4 * i + 1] = as_u32(p5_hmul2(as_h2(m.y), f)), w[4 * i + 2] = as_u32(p5_hmul2(as_h2(m.z), f)), w[4 * i + 3] = as_u32(p5_hmul2(as_h2(m.w), f));
         }
     }
 }
@@ -468,8 +468,13 @@ __global__ void __launch_bounds__(BT, MB) k_moe41(const MoeTile* __restrict__ ti
     static_assert(WH > 0 && NOUT % BR8 == 0, "tile");
     const bool up = !DOWN && blockIdx.x >= NOUT / BR8;
     const ExpMat M = up ? M1 : M0;
+#if DS4_P5000
+    __shared__ __align__(16) float ws[CS][BR8 + 4];
+    __shared__ __align__(16) float xw[CS][BT + 4];
+#else
     __shared__ __align__(16) uint32_t ws[CS / 2][BR8 + 4];
     __shared__ __align__(16) uint32_t xw[CS / 2][BT + 4];
+#endif
     __shared__ uint4 cb[Tab41<TY>::CB];
     {
         const uint4* src = tab41<TY>(X);
@@ -504,8 +509,17 @@ __global__ void __launch_bounds__(BT, MB) k_moe41(const MoeTile* __restrict__ ti
                 for (int h = 0; h < WH; ++h) {
                     uint32_t v[8];
                     half41<TY>(cb, q[w], CS == 32 ? h0 + h : s & 1, v);
+#if DS4_P5000
+                    const int c0 = 16 * (h0 + h);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float2 ff = h2f(v[i]);
+                        ws[c0 + 2 * i][r + w * BT] = ff.x, ws[c0 + 2 * i + 1][r + w * BT] = ff.y;
+                    }
+#else
 #pragma unroll
                     for (int i = 0; i < 8; ++i) ws[8 * (h0 + h) + i][r + w * BT] = v[i];
+#endif
                 }
             x_store<BT, XT>(xw, x);
         }, sum);
@@ -555,8 +569,8 @@ template <int TY> __device__ __forceinline__ float dot41(const uint4* cb, const 
                 m = make_uint4((e.x & 0x00ff00ffu) << 8, e.x & 0xff00ff00u, (e.y & 0x00ff00ffu) << 8, e.y & 0xff00ff00u);
                 s += u.neg(l) ? -sx[l] : sx[l];
             } else m = mags41<TY>(cb, u, l);
-            a = i ? __hfma2(as_h2(m.x), v[0], a) : __hmul2(as_h2(m.x), v[0]);
-            a = __hfma2(as_h2(m.y), v[1], a), a = __hfma2(as_h2(m.z), v[2], a), a = __hfma2(as_h2(m.w), v[3], a);
+            a = i ? p5_hfma2(as_h2(m.x), v[0], a) : p5_hmul2(as_h2(m.x), v[0]);
+            a = p5_hfma2(as_h2(m.y), v[1], a), a = p5_hfma2(as_h2(m.z), v[2], a), a = p5_hfma2(as_h2(m.w), v[3], a);
         }
         r[h] = h2sum(a) + (TY == TY_IQ1S || TY == TY_IQ1M ? 0.125f * s : 0.f);
     }
@@ -568,7 +582,7 @@ __device__ __forceinline__ void x41(const uint4* p, __half2 (&x)[16], float (&sx
     for (int l = 0; l < 4; ++l) {
         const uint4 v = p[l];
         x[4 * l] = as_h2(v.x), x[4 * l + 1] = as_h2(v.y), x[4 * l + 2] = as_h2(v.z), x[4 * l + 3] = as_h2(v.w);
-        sx[l] = sums ? h2sum(__hadd2(__hadd2(x[4 * l], x[4 * l + 1]), __hadd2(x[4 * l + 2], x[4 * l + 3]))) : 0.f;
+        sx[l] = sums ? h2sum(p5_hadd2(p5_hadd2(x[4 * l], x[4 * l + 1]), p5_hadd2(x[4 * l + 2], x[4 * l + 3]))) : 0.f;
     }
 }
 // gate and up: h[pick][r] = swiglu(gate_r . x, up_r . x) * HSC. Warp w of all takes rows w, w + W, .. of the n x 1152; a lane 5 units of both. The x of T tokens in shared memory

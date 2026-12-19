@@ -1,4 +1,4 @@
-# engine-m5n — Mistral 5 Nano on two Tesla P100
+# engine-m5n — Mistral 5 Nano on two Tesla P100 (and Quadro P5000)
 
 Our own engine for Mistral AI's **Mistral 5 Nano** preview (`NemoChonk-Nano-95B-A7B-Preview`: 95.2B parameters, 6.7B active,
 512 experts a MoE layer in MXFP4, gated-delta-product and MQA layers, three hyper-connection streams, a multi-token-prediction
@@ -360,7 +360,7 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 
 ## Requirements
 
-- Two Tesla P100 16 GB, CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
+- Two Tesla P100 16 GB (or two Quadro P5000 16 GB with `--p5000`, see below), CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
   (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB. Conversations that wait take up to 8 GB more, as long as 6 GB stay free
   (`M5N_PARK_MIB=0`: none), pictures 1.8 GB from the first one on.
 - The model: ggml-org's `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` from `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on
@@ -384,10 +384,57 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 - For the server and the checks: a llama.cpp that knows NemoChonk (`b8cf501a3` or newer) built as a library, and Python 3 with
   llama.cpp's `gguf-py`, `jinja2` and `numpy`.
 
+## Quadro P5000 16 GB (sm_61)
+
+```bash
+bash engine-m5n/build.sh --p5000               # -> engine-m5n/build-p5000/m5n (-arch=sm_61 -DM5N_ARCH=61 -DM5N_P5000=1)
+```
+
+The same sources build for two **Quadro P5000 16 GB** (Pascal GP104, sm_61) into `build-p5000/m5n` (cuBLAS linked). The
+build defines `M5N_P5000=1` (`M5N_P5000` defaults to 0 in `m5n_kern.cuh`, so the sm_60 build and its defaults are
+unchanged). The existing m5n kernels already compute in f32 throughout: BF16, Q8_0 and MXFP4 weights are widened/decoded
+to f32, attention, GDP and the indexer keep their f16 K/V storage and convert to f32, and the dense prompt GEMMs use
+`cublasSgemm` (f32); there is no f16-arithmetic kernel or HFMA2 path to replace. All existing switches above apply
+unchanged; the new opt-in P5000 DP4A path is below. The build is sm_61 only and does not mix with the P100 build.
+
+**Opt-in DP4A prompt products (`M5N_PF_DP4A=1`, default off, lossy).** Under `#if M5N_P5000`, the chunk's dense Q8_0
+GEMMs run `k_m5n_q8_quant` + `k_m5n_q8_dp4a` and the MXFP4 experts run `k_m5n_moe_dp4a` (UP and DOWN, column or row
+layout). The dense path quantizes the activations once per call into `P.w32` (`q8 [Cpad][cols]` + f32 scales, padded rows
+zeroed, capacity checked with fallback to f32), supports arbitrary `ldx`/`ldy`, `beta` and slices, and reuses the
+pre-quantized rows for `gemm_xchg`/`send_gemm`; the expert path decodes the weight nibbles to shared int8 and quantizes
+each pick's 32 activations, folding the int32 `__dp4a` dot with `wss[row] * xss[pick]` in f32. It runs only when
+`M5N_PF_HALF=0` and `M5N_PF_GEMM=2`; `router16`/`iqb` (`fp32=true`) stay exact f32 and `gemm_f32` is unchanged. Standalone
+checks: dense rms_rel ~3.75e-3 (odd 100 x 96 case 1.05e-2), MoE UP/DOWN (DNCOL and rows, odd picks) ~3.7e-3-4.3e-3;
+ptxas: 64 x 128 tile 123 regs/0 spills, 64 x 256 tile 128 regs/16 B spill, MoE 103-109 regs/0 spills. Real engine
+(`M5N_PF_HALF=0 M5N_PF_DP4A=1` against the f32 baseline): long prompts 4,212 / 4,313 / 8,611 tokens **+3.2 % / +7.7 % /
++5.6 %** (680.2→702.0, 656.1→706.8, 696.1→735.0 tok/s); short prompts mixed/noisy (e.g. 62.4→59.8, 157.7→119.3,
+250.4→240.3 tok/s); decode `pred_tok_s` unchanged within noise; `a_en`/`b_prose`/`d_long` text identical, while
+`c_code`/`d_long_x2`/`d_long_x4` reasoning text differs (the expected loss of an opt-in DP4A path; exact f32 stays the
+default).
+
+**Full-model check (22 Dec 2026, two Quadro P5000 16 GB, 180 W a card, Q8_0 upload revision `f3fb9c7`).** Against
+llama.cpp on the CPU (a current build that knows NemoChonk):
+
+| Prompt | Tokens | KL mean | Same top-1 | Top-5 overlap |
+|---|---:|---:|---:|---:|
+| `a_en` | 20 | 0.00095 | 18/20 | 4.90 |
+| `b_prose` | 36 | 0.00077 | 35/36 | 4.94 |
+| `c_code` | 152 | 0.00027 | 151/152 | 4.89 |
+| `d_long` (one at a time) | 4,198 (last 64) | 0.00268 | 62/64 | 4.80 |
+| `d_long` (chunks of 2,048) | 4,198 (last 64) | 0.00256 | 61/64 | 4.80 |
+
+- Layer streams (`a_en`): cosine ≥ 0.988 on every block, final block 0.996-0.999.
+- Reading `d_long` (4,198 tokens, chunks of 2,048, layer-major groups of 4, cold from empty slots): **588.4 tok/s**
+  (7.13 s); chunk by chunk (`M5N_LM=1`): 481.7 tok/s (8.71 s); one token at a time: 57.2 tok/s (73.35 s). `M5N_LM=1`
+  and the default groups give bit-identical logits (`cmp`) on the last 64 positions.
+- Writing: 57.15 tok/s on code (128 tokens after the 152-token prompt); 52.35 tok/s after the 4,198-token prompt.
+- Load 33 s; 55.1 % / 52.2 % of the expert halves in VRAM slots at an 8k context (cards 0 / 1).
+
 ## Build
 
 ```bash
 bash engine-m5n/build.sh                       # -> engine-m5n/m5n (~1 minute; waits while free RAM is low)
+bash engine-m5n/build.sh --p5000               # -> engine-m5n/build-p5000/m5n (sm_61, M5N_P5000=1)
 ARCH=sm_61 bash engine-m5n/build.sh            # Titan Xp and other GP102 / GP104 cards ("Other cards" below)
 L=/path/to/llama.cpp
 g++ -O2 -std=c++17 -pthread -I$L/include -I$L/ggml/include -o engine-m5n/serve/m5n_tok engine-m5n/serve/m5n_tok.cpp \
@@ -482,6 +529,7 @@ To test writing deep in a conversation without reading it every time, `M5N_STATE
 | `M5N_CHUNK` | 0 (test program), 4096 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
 | `M5N_XS` | 2 | reading: the GEMM before each exchange in this many token slices of 1,024 or more, each copied while the next computes (1: one GEMM, then the copy); the same logits |
 | `M5N_PF_HALF` | auto (`run_server.sh`: 1 on an sm_60 build, 0 on any other), 0 (test program) | [the prompt read](#reading-in-fp16-the-default-or-fp32-a-switch): 1: a chunk's dense products and experts in FP16 with short sums; 0: FP32. Parts of the FP16 read: `M5N_PF_MOEH` (2; 1: the first half2 expert kernel, 0: FP32), `M5N_PF_ATTNH`, `M5N_PF_IDXH` (1; 0: FP32; only without the tiled attention and indexer) |
+| `M5N_PF_DP4A` | 0 (off) | engine-m5n P5000 build (`M5N_P5000`): the chunk's dense Q8_0 GEMMs (`k_m5n_q8_dp4a`) and MXFP4 experts (`k_m5n_moe_dp4a`, UP and DOWN, column or row layout) on int8 activations + native DP4A; only when `M5N_PF_HALF=0` and `M5N_PF_GEMM=2`; `router16`/`iqb` stay f32. **Lossy**: relative rms 3.7e-3-4.3e-3; real-engine long prompts +3.2 % / +7.7 % / +5.6 % (4,212 / 4,313 / 8,611 tokens), short prompts mixed/noisy, decode unchanged; some long-prompt reasoning text differs |
 | `M5N_HG`, `M5N_DNR`, `M5N_UP64`, `M5N_RSPLIT` | 2, 1, 1, 1 | the FP16 read: the dense products (2: `k_hgc`, FP16 sums of 128 columns; 3: added up in FP32; 0: cuBLAS Hgemm, one chain); the experts' DOWN by row pairs (0: column pairs); their UP in tiles of 64 picks (0: 32, the same bits); the router's and latents' products split between the cards (2: the FP32 read too, other last bits: cuBLAS takes another kernel for 2,048 tokens or fewer, `bench/mb_pol.cu`; 0: neither) |
 | `M5N_HG3`, `M5N_SASSFIX` | 1, 1 | the FP16 read's dense product with its operands in other register banks (0: `k_hgc`); `M5N_SASSFIX=0` is for `build.sh`: without the register renaming behind ptxas (also where there is no `python3`). The same bits; `bench/mb_pf3.cu` |
 | `M5N_RKEEP`, `M5N_RKEEP_H` | 1, 512 | the experts a read leaves in VRAM: every block's most used ones (0: the last used, as before); a use this many tokens back counts half (128 to 2,048 made no difference). The same bits |

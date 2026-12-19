@@ -1,13 +1,21 @@
 #!/bin/bash
-# build.sh [OUT] : build engine-ds4 (DeepSeek V4 Flash on two P100) with nvcc. MODEL=v41: for DeepSeek V4.1 Flash. ARCH=sm_75 for tests on another card.
+# build.sh [--p5000] [OUT] : build engine-ds4 (DeepSeek V4 Flash on two P100, or on two Quadro P5000 with --p5000) with nvcc.
+# MODEL=v41: for DeepSeek V4.1 Flash. ARCH=sm_75 for tests on another card.
+# --p5000: sm_61 with -DDS4_P5000=1 (f32 prompt/expert paths), default output build-p5000/ds4 or build-p5000/ds41.
 # The CPU's experts are AVX-512 VNNI code. On a machine without it they are left out and the cards compute everything; VNNI=1 / VNNI=0 builds for another machine.
 # Guarded like m5n's: no build under 12 GiB free RAM, and nvcc stops when MemAvailable falls under 6 GiB.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
+P5000=0
+if [ "${1:-}" = "--p5000" ]; then P5000=1; shift; fi
 [ "${MODEL:-v4}" = v41 ] && { M=-DDS41; B=ds41; } || { M=; B=ds4; }
 CPUS="ds4_cpu ds4_cpub"
-OUT=${1:-$D/$B}
+if [ "$P5000" = 1 ]; then OUT=${1:-$D/build-p5000/$B}; M="$M -DDS4_P5000=1"; else OUT=${1:-$D/$B}; fi
 ARCH=${ARCH:-sm_60}
+if [ "$P5000" = 1 ]; then
+  case "$ARCH" in sm_60|sm_61) ARCH=sm_61 ;; *) echo "build: ARCH=$ARCH: --p5000 builds sm_61"; exit 1 ;; esac
+fi
+mkdir -p "$(dirname "$OUT")"
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
 [ "$(avail)" -lt 12 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
 CXX=${CXX:-g++-13}

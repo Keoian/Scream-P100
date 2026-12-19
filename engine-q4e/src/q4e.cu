@@ -38,6 +38,10 @@
 #ifndef Q4E_F16
 #define Q4E_F16 0
 #endif
+// 1 in the Quadro P5000 build only (engine-q4e/build.sh --p5000): new P5000-specific code is guarded by this, not by Q4E_ARCH
+#ifndef Q4E_P5000
+#define Q4E_P5000 0
+#endif
 // 1 on sm_61 unless the comparison build asks for the P100's f16 path: the prompt products and tiles follow it. Titan Xp has
 // its own f32 prompt path (Q4E_TITAN, build.sh ARCH=sm_61): the two are never on together.
 #ifndef Q4E_F32

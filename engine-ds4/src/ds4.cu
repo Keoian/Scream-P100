@@ -1928,7 +1928,11 @@ struct Engine {
         const int nk = std::min(pe, WIN) + (listed(L) ? std::min(nc, ITOP) : nc), nm = (nk + 127) / 128;
         k_att_sm<4, 1><<<dim3(nm, n), 128, 0, K.s>>>((const uint32_t*) P.qa, Y, p0, t0, K.S, K.ldS, P.mx, K.ldS / 128);
         K.mark("att: scores");
+#if DS4_P5000
+        k_att_vm<16><<<n, 512, 0, K.s>>>(K.S, K.ldS, P.mx, K.ldS / 128, nm, Y, p0, t0, L.freq, L.sink, (uint32_t*) P.x16, P.xs);
+#else
         k_att_vm<32><<<n, 512, 0, K.s>>>(K.S, K.ldS, P.mx, K.ldS / 128, nm, Y, p0, t0, L.freq, L.sink, (uint32_t*) P.x16, P.xs);
+#endif
         K.mark("att: values");
         gemm8(K, L.oa, 0, OAC, ORK, OGC, P.x16, P.xs, n, K.lo, OGC * ORK, 0);
         K.mark("att: o_a");
