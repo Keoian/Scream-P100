@@ -166,6 +166,27 @@ DS4_MTP=/data/ds4/mtp.gguf serve/run_server.sh --port 8080 -c 64k \
 `python3 serve/test_http.py http://127.0.0.1:8080` then checks it. The server has no password: `--host` opens it to a network, so do that only
 on one you trust.
 
+### A longer context
+`-c` sets it when the server starts: `-c 64k` is the default, and `128k`, `256k`, `512k` and `1m` (what the models were made for) are accepted for both
+models. The context takes VRAM from the expert slots, no more RAM:
+
+| `-c` | V4: rows a card, experts in VRAM | V4.1 with DSpark: rows a card, experts in VRAM | |
+|---|---:|---:|---|
+| **`64k`** | 0.4 GiB, 25 % | 0.2 GiB, 16 % | **run on two P100** |
+| `128k` | 0.8 GiB, 24 % | 0.4 GiB, 16 % | 🧪 calculated |
+| `256k` | 1.7 GiB, 22 % | 0.8 GiB, 15 % | 🧪 calculated |
+| `512k` | 3.4 GiB, 18 % | 1.6 GiB, 13 % (chunks of 8,192) | 🧪 calculated |
+| `1m` | 6.7 GiB, 10 % | 3.1 GiB, 10 % (chunks of 8,192) | 🧪 calculated |
+
+**Beyond 64k nothing has been run on the real models yet**, and the longest prompt read so far had 40,000 tokens; the other rows follow from the sizes
+in the code. Checked was the code itself, on small models with random weights that begin far into a text behind made-up rows (`--runs "... at=P"`): up to
+position 131,072 the indexer's quick selection gave the same logits as a full one, to the bit, and chunks and single windows agreed as closely as near the
+start of a text, for V4 up to 524,288 and for V4.1 up to 262,144.
+
+Expect slower writing the fewer experts fit, and slower reading far into a text, where the indexer has more to search. If a prompt's chunks no longer fit
+beside the experts, the engine halves them by itself and says so at the start. If you try a long context, please
+[tell us](https://github.com/Megla123/Scream-P100/issues) what the start line and the speeds were.
+
 ## Switches
 | Variable | Default | |
 |---|---|---|

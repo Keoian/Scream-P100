@@ -4,7 +4,7 @@
 // card 1's on both: the same bits). The experts (89 GB) live as one half a card in page-locked RAM and in the card's VRAM slots
 // under an LRU that takes the same decisions on both cards. Expert products run in FP16 pairs (m5n's trick), sums in FP32.
 //   ds4 --model V4.gguf --tokens tokens.bin [--dump DIR --names a,b] [--gen N] [--ctx C] [--win T] [--chunk TC] [--layers N] [--slots S]
-//       [--virtual] [--check] [--runs "tok=F dump=DIR names=a,b win=T chunk=C gen=N cpu=0|1 cpu_ms=X pcie_ms=X fill=K spec=T share=X cold=1; ..."]
+//       [--virtual] [--check] [--runs "tok=F dump=DIR names=a,b win=T chunk=C gen=N cpu=0|1 cpu_ms=X pcie_ms=X fill=K spec=T share=X cold=1 tail=N at=P; ..."]
 //   ds4 --serve --native V4.gguf [--max-context N] [--lookup K]     (ds4_serve.cuh)
 #include "ds4_cpu.hpp"
 #include "ds4_cpub.hpp"
@@ -1085,14 +1085,20 @@ struct Engine {
                 n0 = (int) (fr * (NM - nbig) * NE), n1 = (int) (fr * nbig * NE);
                 return fr;
             };
-            const size_t cb = cards[0].big_b;
-            const int share = env_i("DS4_SHARE", 1);
-            if (cb && (!share || (share == 1 && fit(room > cb ? room - cb : 0) == 1.0))) fit(room > cb ? room - cb : 0);   // the chunk's buffers have memory of their own
-            else fit(room), lent = lent_max = cb ? (int) ((cb + 0x10000 + common - 1) / common) : 0;
+            const int share = env_i("DS4_SHARE", 1), asked = a.chunk;
+            for (;; a.chunk /= 2) {
+                if (a.chunk < asked) for (Card& K : cards) K.pf.TC = a.chunk, K.big_b = chunk_at(K, nullptr, a.chunk);
+                const size_t cb = cards[0].big_b;
+                lent = lent_max = 0;
+                if (cb && (!share || (share == 1 && fit(room > cb ? room - cb : 0) == 1.0))) fit(room > cb ? room - cb : 0);   // the chunk's buffers have memory of their own
+                else fit(room), lent = lent_max = cb ? (int) ((cb + 0x10000 + common - 1) / common) : 0;
+                if (n0 - lent >= TW * TK + 8 || a.chunk < 4096) break;   // (a long context leaves less: chunks of half the length then)
+            }
+            if (a.chunk < asked && n0 - lent >= TW * TK + 8) std::fprintf(stderr, "ds4: a context of %d leaves room for chunks of %d tokens, not %d\n", ctx, a.chunk, asked);
         } else
             n1 = nbig ? std::max(n0 * nbig / std::max(1, NM - nbig), 2 * TW * TK) : 0;   // (tests)
         fill_max = std::max(0, std::min(fill_max, 8));
-        if (n0 - lent < TW * TK + fill_max || (nbig && n1 < TW * TK + fill_max)) throw std::runtime_error("ds4: no room for expert slots");
+        if (n0 - lent < TW * TK + fill_max || (nbig && n1 < TW * TK + fill_max)) throw std::runtime_error("ds4: a context of " + std::to_string(ctx) + " leaves no room for expert slots: take a shorter one");
         for (Card& K : cards) {
             on(K);
             K.pool[0] = (uint8_t*) K.dalloc(common * n0);
@@ -1518,7 +1524,10 @@ struct Engine {
         P.raw = (__half*) get((WIN + T) * HD * 2);
         P.ck = (float*) get((R128 + T) * (V41 ? 1 : 2) * HD * 4), P.cs = (float*) get((R128 + T) * (V41 ? 1 : 2) * HD * 4);
         P.ik = (float*) get(V41 ? 4 : (R128 + T) * 2 * ID * 4), P.is = (float*) get(V41 ? 4 : (R128 + T) * 2 * ID * 4);
-        P.hv = (__half*) get(pb * FEC * 2), P.eh = (__half*) get(pb * FEC * 2), P.ey = (__half*) get(pb * N * 2);
+        P.hv = (__half*) get(pb * FEC * 2), P.eh = (__half*) get(pb * FEC * 2);
+        // (V4.1 also keeps the candidate blocks' keys in it, ctx / 8 a token, and 128 tokens' Engram rows)
+        const size_t eyb = std::max(pb * N * 2, V41 ? std::max((size_t) P.TI * (size_t) (K.ldi / 8), (size_t) 128 * (6144 + 5 * N)) * 4 : (size_t) 0);
+        P.ey = (__half*) get(eyb);
         const Rows& R = K.big;
         const size_t I = (size_t) P.TI;
         for (int k = 0; k < 2; ++k) {
@@ -1526,7 +1535,7 @@ struct Engine {
             auto f = [&](float* first, size_t n) { return k ? (float*) get(n * 4) : first; };
             l.q = f(R.q, A * NHC * HD), l.S = f(R.S, A * NHC * (size_t) K.ldS), l.qa = f(R.ao, A * NHC * HD / 2), l.mx = (float*) get(A * NHC * (size_t) (K.ldS / 128) * 4), l.lo = f(R.lo, A * OGC * ORK), l.iq = f(R.iq, I * IH * ID), l.score = f(R.score, I * (size_t) K.ldi);
             l.cand = (unsigned*) f((float*) R.cand, (ctx / RMIN >= TKMIN ? I : 1) * 2 * TKC), l.x16 = (__half*) f((float*) P.x16, std::max(T, A * OGC) * N / 2), l.xs = f(P.xs, std::max(T, A * OGC));
-            l.ih = (__half*) f((float*) P.ih, I * IH * ID / 2), l.is16 = f(P.is16, I), l.hv = (__half*) f((float*) P.hv, pb * FEC / 2), l.eh = (__half*) f((float*) P.eh, pb * FEC / 2), l.ey = (__half*) f((float*) P.ey, pb * N / 2);
+            l.ih = (__half*) f((float*) P.ih, I * IH * ID / 2), l.is16 = f(P.is16, I), l.hv = (__half*) f((float*) P.hv, pb * FEC / 2), l.eh = (__half*) f((float*) P.eh, pb * FEC / 2), l.ey = (__half*) f((float*) P.ey, eyb / 4);
         }
         P.darena = (uint8_t*) get(arena_of(T)), P.stage = (uint8_t*) get(P.stage_b * NSB);
     }
@@ -2473,6 +2482,35 @@ struct Engine {
             t0 += T;
         }
         mtp_fed = std::max(mtp_fed, end);
+    }
+    // tests: as if p tokens had been read, with made-up rows (the same on both cards), so that the far end of a long context takes seconds
+    void pretend(int p) {
+        if (p >= ctx) throw std::runtime_error("ds4: the context is full");
+        const size_t M = (size_t) 1 << 22;
+        std::vector<float> f(M);
+        std::vector<uint16_t> h(M);
+        uint64_t r = 88172645463325252ull;
+        for (size_t i = 0; i < M; ++i) r ^= r << 13, r ^= r >> 7, r ^= r << 17, f[i] = (float) (r >> 40) / 8388608.f - 1.f, h[i] = f2h(f[i]);
+        std::vector<uint16_t> b;
+        for (Card& K : cards) {
+            CK(cudaSetDevice(K.dev));
+            auto half = [&](__half* at, size_t rows, size_t w, size_t from) {
+                b.resize(rows * w);
+                for (size_t i = 0; i < rows; ++i) std::memcpy(b.data() + i * w, h.data() + (from + i * 7) % (M - w), w * 2);
+                if (rows) CK(cudaMemcpy(at, b.data(), b.size() * 2, cudaMemcpyHostToDevice));
+            };
+            auto full = [&](float* at, size_t n, size_t from) { CK(cudaMemcpy(at, f.data() + from, n * 4, cudaMemcpyHostToDevice)); };
+            for (int il = 0; il < NM; ++il) {
+                Layer& L = K.L[(size_t) il];
+                const size_t o = (size_t) il * 9973;
+                half(L.raw, 2 * WIN, HD, o + 1);
+                if (!L.cr) continue;
+                half(L.comp, (size_t) (p / L.cr), HD, o + 2), full(L.ck, (size_t) L.crows * (size_t) L.cw, o + 3), full(L.cs, (size_t) L.crows * (size_t) L.cw, o + 4);
+                if (L.icomp) half(L.icomp, (size_t) (p / L.cr), ID, o + 5);
+                if (!V41 && L.cr == R4) full(L.ik, (size_t) L.crows * 2 * ID, o + 6), full(L.is, (size_t) L.crows * 2 * ID, o + 7);
+            }
+        }
+        toks.assign((size_t) p, 1);
     }
     int run_chunk(const int* ids, int T, int more = 0) {   // more: that many tokens of the same text follow behind them (the next calls'); without them -1
         const Hold hold(*this);
@@ -3476,7 +3514,7 @@ int main(int argc, char** argv) {
         for (auto& r : runs) {
             auto str = [&](const char* k, const std::string& d) { return r.count(k) ? r[k] : d; };
             auto num = [&](const char* k, double d) { return r.count(k) ? std::atof(r[k].c_str()) : d; };
-            const int chunk = std::min(a.chunk, (int) num("chunk", a.runs.empty() ? a.chunk : 0)), w = std::max(1, std::min((int) num("win", a.win), TW)), gen = (int) num("gen", a.gen);
+            const int chunk = std::min(E.a.chunk, (int) num("chunk", a.runs.empty() ? a.chunk : 0)), w = std::max(1, std::min((int) num("win", a.win), TW)), gen = (int) num("gen", a.gen);
             E.a.dump = str("dump", a.dump), E.a.logits = !E.a.dump.empty();
             E.dnames.clear();
             std::stringstream ss(str("names", a.names));
@@ -3510,6 +3548,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "ds4: ---- run%s\n", l.c_str());
             }
             E.toks.clear();   // a new conversation: nothing before position 0 is ever read
+            if (num("at", 0) > 0) E.pretend((int) num("at", 0));
             E.mtp_fed = E.mrow0 = E.mrows = 0;
             const int nd = (int) num("mtp", 0), lk = (int) num("lookup", 0);
             E.drafting = E.mtp && nd > 0;
@@ -3517,9 +3556,10 @@ int main(int argc, char** argv) {
             uint32_t w0 = E.nwin;
             double t0 = now_s();
             size_t p = 0;
-            for (; chunk && p < ids.size(); p += std::min(ids.size() - p, (size_t) chunk)) {
-                const int T = (int) std::min(ids.size() - p, (size_t) chunk);
-                next[0] = E.run_chunk(ids.data() + p, T, (int) (ids.size() - p) - T);
+            const size_t head = ids.size() - std::min(ids.size(), (size_t) num("tail", 0));   // tail=N: the last N tokens by windows
+            for (; chunk && p < head; p += std::min(head - p, (size_t) chunk)) {
+                const int T = (int) std::min(head - p, (size_t) chunk);
+                next[0] = E.run_chunk(ids.data() + p, T, (int) (head - p) - T);
             }
             for (; p < ids.size(); p += (size_t) w) {
                 const int T = (int) std::min(ids.size() - p, (size_t) w);
