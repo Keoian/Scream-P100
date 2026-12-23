@@ -9,3 +9,16 @@
 __pycache__/
 /my-profile*.json
 /results*.json
+
+# Local build outputs, logs and dated backups -- generated, never uploaded
+/data/
+/engine-m5n/build/
+/engine-m5n/serve/m5n_tok
+/engine-mg/build/
+/engine-mg/build-noguard.sh
+/engine-mg/mg
+/engine-mg/*.log
+/engine-mg/serve/mg_vis
+/engine-mg/serve/mg_vis-gpu
+/engine-mg/serve/*.bak-*
+/*.log
