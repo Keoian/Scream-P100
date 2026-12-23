@@ -113,6 +113,12 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
     overflows in FP16 on Pascal, and llama.cpp's BF16 accumulation alone does not cure it there (median cosine 0.90 against the CPU's rows,
     0.999 with cuBLAS in F32).
   - It needs llama.cpp `b4db4ebf8` or newer.
+- **24 Dec 2026:** 🌀 **Mistral 5 Nano: writing no longer collapses in a long conversation, and 1M of context.** Three changes on the writing path, all with the same bits: past 128k the K/V rows live in
+  page-locked RAM with a ring cache of 32,768 rows a block on each card (`M5N_KVRAM`: 46 % of the experts in VRAM at 734k instead of 22 %); each card searches half of the positions (`M5N_IDXS`); the attention's
+  small kernels were rewritten (`M5N_ATT3`, `src/m5n_att.cuh`), which helps every conversation past 2,048 tokens.
+    - Three replies in a row from the same saved conversation, 125 W, the build before and this one: 82 -> **91 tok/s** after 223,936 tokens, 70 -> **85** after 465,811, 52 -> **79** after 733,780; every text the same.
+    - 14 short tasks: 105 -> **109 tok/s** (three runs of the new build, four of the old), every token the same. Five turns after 29,127 tokens: the same text, 95 -> 99 tok/s.
+    - `-c 1m`: a 1,037,421-token document read in 19.6 min (883 tok/s), both hidden facts found, then 75 tok/s. It takes 8.6 GB of RAM on top of the experts' 48. Reading a long document costs about 1 % more time than with the rows on the cards.
 - **23 Dec 2026 (night):** 🌀 **Mistral 5 Nano: up to 768k of context, and only a long conversation pays for it.** The K/V rows and indexer keys (10 KB a position on each card) used to be set aside at
   load for the whole `-c`. Now their addresses lie inside the expert slots, and a slot gives up its experts only when the conversation reaches the rows under it; the warm experts among them move to slots
   that held cold ones (1,089 halves in 25 ms before a 224k document), and a shorter conversation gives the slots back. The kernels do not change.
