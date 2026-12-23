@@ -113,6 +113,12 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
     overflows in FP16 on Pascal, and llama.cpp's BF16 accumulation alone does not cure it there (median cosine 0.90 against the CPU's rows,
     0.999 with cuBLAS in F32).
   - It needs llama.cpp `b4db4ebf8` or newer.
+- **23 Dec 2026 (night):** 🌀 **Mistral 5 Nano: up to 768k of context, and only a long conversation pays for it.** The K/V rows and indexer keys (10 KB a position on each card) used to be set aside at
+  load for the whole `-c`. Now their addresses lie inside the expert slots, and a slot gives up its experts only when the conversation reaches the rows under it; the warm experts among them move to slots
+  that held cold ones (1,089 halves in 25 ms before a 224k document), and a shorter conversation gives the slots back. The kernels do not change.
+    - 14 short tasks of 512 tokens at 125 W, two runs of the old build and four of the new: 96 tok/s at `-c 256k` before, **105** at `-c 768k` now (54 % of the experts in VRAM instead of 43 %), every token the same; also
+      with the rows growing 256 positions at a time. A conversation of five turns after 29,127 tokens: the same text, written 3-8 % faster.
+    - A 733,780-token document read in 12 min (1,016 tok/s), both hidden facts found, then 47 tok/s. `M5N_KVGROW=0` sets the context aside at load as before.
 - **23 Dec 2026 (evening):** 🌀 **Mistral 5 Nano: faster writing, drafts and next turns, the same bits.** At 125 W, against the build of the evening before: code (1,024 tokens, the builds in turn)
   96 -> **104 tok/s** (the old one wrote 101 the evening before), a Python file rewritten through the server 108 -> 115, a question about quoting a document 99 -> 109, new code 98 -> 101, a story 106 -> 109; 33,577 tokens
   read cold 1,490 -> **1,540 tok/s**, a 223,936-token document in 163 s (168). Eight whole replies (FP16 and FP32 reads), a conversation of five turns and the logits after 4,198 and 33,577 tokens are identical.

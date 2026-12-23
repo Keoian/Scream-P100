@@ -204,6 +204,7 @@ struct Block {
     Mat16 ldown, lup, su, sd;
 };
 
+constexpr int KV_MIN_SLOTS = 1024;   // M5N_KVGROW: fewer expert slots than this beside a full context: refused at load (a read borrows some of them for its buffers)
 struct Lru {   // from hy4: the slots of one card, the same decisions on both cards
     std::unordered_map<int, int> slot_of;
     std::vector<int> owner;
@@ -224,6 +225,7 @@ struct Lru {   // from hy4: the slots of one card, the same decisions on both ca
 
 struct Pf {   // phase 3 (19 Dec): a chunk's buffers on one card (M5N_CHUNK tokens; 0: no chunked read)
     int TC = 0, nstg = 32, nq = std::getenv("M5N_NQ") ? std::max(8, atoi(std::getenv("M5N_NQ"))) : 112;
+    int ictx = 0;                // the length of a row of isc (positions)
     int TCm = 0;                 // the biggest chunk (TC: the one the buffers are laid out for now)
     bool pool = false;           // 22 Dec (M5N_PF_POOL): the big buffers lie in the last `held` expert slots, only while a prompt is read
     int held = 0;
@@ -294,6 +296,10 @@ struct Card {
     uint8_t* pool = nullptr;
     int slots = 0;
     Lru lru;
+    // M5N_KVGROW (23 Dec night): the K/V rows (and the indexer's keys) of the whole context have their addresses in the pool's first slots; a
+    // slot under rows in use (positions below kv_cap) is off: not in the Lru. kv_top: past the last one that is off
+    std::vector<char> off;
+    int kv_cap = 0, kv_top = 0;
     uint8_t* hexp = nullptr;   // page-locked [moe layer][expert] halves
     // M5N_DEVCACHE (20 Dec): the cache decided on the card (DCache), hexp as the kernels see it, a stream for k_cache_copy; dev_live: the
     // card's state is the newer one, host_dirty: the host's Lru is
@@ -335,6 +341,7 @@ struct Model {
     int nb = 0, nmoe = 0;
     float eps_rms = 1e-5f, eps_ln = 1e-6f, wscale = 3.16f;
     int ctx = 8192;
+    bool kvgrow = false;   // M5N_KVGROW: the K/V rows in the expert slots, as many as the conversation needs (Engine::kv_set)
     Card cards[NC];
     Shared X{};
     const uint16_t* emb = nullptr;   // token_embd in the mapping
@@ -586,9 +593,11 @@ static void load_card(Model& M, int c) {
             b.ikn_w = upf(K, g.t(bn(il, "indexer.k_norm.weight")));
             b.ikn_b = upf(K, g.t(bn(il, "indexer.k_norm.bias")));
             b.awo = upmat(K, g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD);
-            b.K = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
-            b.V = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
-            b.Ki = (__half*) dalloc(K, (size_t) M.ctx * ID * 2);
+            if (!M.kvgrow) {   // (else in the expert slots: kv_place)
+                b.K = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
+                b.V = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
+                b.Ki = (__half*) dalloc(K, (size_t) M.ctx * ID * 2);
+            }
         }
         if (b.dense || b.moe) {
             b.hcf_r = upf(K, g.t(bn(il, "hc_ffn_read.weight")));
@@ -927,7 +936,7 @@ static size_t pf_layout(Card& K, int ctx, int TC, bool half, uint8_t* base) {
           *iw = f(T * IH), *isc = f((size_t) P.nq * ctx), *sel = f(T * TK), *list = f(T * ITOP), *tkc = f((size_t) P.nq * 2 * TKC),
           *stg = f((size_t) 2 * P.nstg * HALF_EXP / 4);
     if (base) {
-        P.TC = TC;
+        P.TC = TC, P.ictx = ctx;
         P.emb = emb, P.st = st, P.xa = xa, P.xr = xr, P.xf = xf, P.mix = mix, P.ay = ay, P.ao = ao, P.part = part, P.recv[0] = r0, P.recv[1] = r1;
         P.gy = P.mix, P.gc = P.gy + T * GROWS_C, P.go = P.gc + T * GCH_C, P.gn = P.go + T * GZ_C, P.eh = P.mix;   // GDP's rows while the mixer runs, the experts' hidden rows after it
         P.rl = rl, P.wsel = wsel, P.lat = lat, P.latp = latp, P.latn = latn, P.lrecv[0] = l0, P.lrecv[1] = l1, P.sh = sh, P.ey = ey, P.w32 = w32, P.w32_n = mx;
@@ -1077,7 +1086,7 @@ struct Engine {
         const Lru& U = K.lru;
         DCache& D = K.dc;
         std::vector<int> so((size_t) D.nkeys, -1);
-        std::vector<unsigned> ts((size_t) D.slots, 0);
+        std::vector<unsigned> ts((size_t) D.slots, 0xffffffffu);   // (a slot out of the Lru: never the coldest)
         for (int s = 0; s < D.slots; ++s)
             if (U.owner[(size_t) s] >= 0) so[(size_t) U.owner[(size_t) s]] = s;
         unsigned t = 0;
@@ -1105,8 +1114,9 @@ struct Engine {
         U.slot_of.clear();
         for (int s = 0; s < D.slots; ++s)
             if (U.owner[(size_t) s] >= 0) U.slot_of[U.owner[(size_t) s]] = s;
-        std::vector<int> order((size_t) D.slots);
-        for (int s = 0; s < D.slots; ++s) order[(size_t) s] = s;
+        std::vector<int> order;
+        for (int s = 0; s < D.slots; ++s)
+            if (ts[(size_t) s] != 0xffffffffu) order.push_back(s);
         std::sort(order.begin(), order.end(), [&](int a, int b) { return ts[(size_t) a] < ts[(size_t) b]; });
         U.lru.clear();
         for (int s : order) U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
@@ -2339,19 +2349,19 @@ struct Engine {
                 for (int t0 = ra; t0 < rb; t0 += P.nq) {
                     const int nq = std::min(P.nq, rb - t0), nmax = p0 + t0 + nq;
                     if (idx2 == 3)
-                        k_idx_score_T5<<<dim3((nmax + IK5 - 1) / IK5, (nq + IQ5 - 1) / IQ5), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
+                        k_idx_score_T5<<<dim3((nmax + IK5 - 1) / IK5, (nq + IQ5 - 1) / IQ5), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, P.ictx);
                     else if (pf_half && pf_idxh)
-                        k_idx_score_H<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
+                        k_idx_score_H<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, P.ictx);
                     else if (idx2 == 2)
-                        k_idx_score_T3<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
+                        k_idx_score_T3<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, P.ictx);
                     else if (idx2)
-                        k_idx_score_T2<<<dim3((nmax + 63) / 64, (nq + IQB - 1) / IQB), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
+                        k_idx_score_T2<<<dim3((nmax + 63) / 64, (nq + IQB - 1) / IQB), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, P.ictx);
                     else
-                        k_idx_score_T<<<dim3((nmax + 7) / 8, nq), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, P.isc, M.ctx);
+                        k_idx_score_T<<<dim3((nmax + 7) / 8, nq), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, P.isc, P.ictx);
                     if (tkl == 2)
-                        k_topk_list_T2<<<nq, 1024, 0, K.st>>>(P.isc, M.ctx, p0, t0, P.list, P.tkc);
+                        k_topk_list_T2<<<nq, 1024, 0, K.st>>>(P.isc, P.ictx, p0, t0, P.list, P.tkc);
                     else
-                        k_topk_list_T<<<nq, 1024, 0, K.st>>>(P.isc, M.ctx, p0, t0, P.list);
+                        k_topk_list_T<<<nq, 1024, 0, K.st>>>(P.isc, P.ictx, p0, t0, P.list);
                 }
                 if (split) {   // my rows into the other card's lists, then its rows here
                     const int o = 1 - c;
@@ -2469,7 +2479,103 @@ struct Engine {
     // 21 Dec (night): how many chunks the next group takes of the rem left: lm, but the last two groups share what is left evenly
     // (17 chunks at lm 4: 4 4 4 3 2, not 4 4 4 4 1: a lone chunk has nothing to compute while its experts cross PCIe). M5N_LM_EVEN=0: lm
     int lm_even = 1;
-    int lm_take(int rem) const { return lm_even && rem > lm && rem < 2 * lm ? (rem + 1) / 2 : std::min(rem, lm); }
+    int lm_take(int rem) const {
+        const int m = lm_room();
+        return lm_even && rem > m && rem < 2 * m ? (rem + 1) / 2 : std::min(rem, m);
+    }
+    // the most chunks (up to lm) whose rows between blocks fit in half the slots left beside a long context's K/V rows
+    int lm_room() const {
+        const Card& K = M.cards[0];
+        const int in = (int) K.lru.lru.size(), room = std::min(in / 2, K.slots - K.pf.held - K.kv_top);
+        int m = lm;
+        for (; m > 1; --m) {
+            const size_t fl = (size_t) (m - 1) * 5 * K.pf.TC * N + (lm_pipe > 0 && m >= std::max(2, lm_pipe) ? pipe_floats(K.pf.TC) : 0);
+            if ((int) ((fl * 4 + HALF_EXP - 1) / HALF_EXP) <= room) break;
+        }
+        return m;
+    }
+    // 23 Dec (night), M5N_KVGROW (default on): the context's K/V rows take expert slots only as the conversation grows. Their addresses are fixed
+    // (kv_place), so no kernel and no captured graph knows of it; the bits are the same, only which halves are in VRAM differs.
+    // kv_set(cap): rows below cap are in use from now on. The slots under them leave the Lru: the coldest halves of all are dropped, and a taken
+    // slot with a warmer half hands it to a slot that loses a cold one (a copy within the card), as if the pool had always been smaller. Rows that
+    // are no longer in use give their slots back, empty and the coldest. Both cards idle, no read under way
+    const int kv_step = env("M5N_KV_STEP") ? std::max(256, atoi(env("M5N_KV_STEP")) / 256 * 256) : 4096;   // positions the rows grow by (a multiple of the score kernels' blocks)
+    void kv_set(int cap) {
+        const double t0 = now_s();
+        const int was = M.cards[0].kv_cap;
+        size_t moved = 0;
+        for (int c = 0; c < NC; ++c) {
+            Card& K = M.cards[c];
+            CK(cudaSetDevice(c));
+            CK(cudaDeviceSynchronize());
+            host_cache(K);
+            Lru& U = K.lru;
+            const size_t ns = (size_t) K.slots;
+            std::vector<char> off(ns, 0), in(ns, 0), mark(ns, 0);
+            const auto rows = [&](const __half* p, int dim) {
+                const size_t lo = (size_t) ((const uint8_t*) p - K.pool), hi = lo + (size_t) cap * dim * 2;
+                for (size_t s = lo / HALF_EXP; s * HALF_EXP < hi; ++s) off[s] = 1;
+            };
+            if (cap > 0)
+                for (int il = 0; il < M.nb; ++il)
+                    if (const Block& b = K.B[(size_t) il]; b.kind == K_MQA) rows(b.K, HD), rows(b.V, HD), rows(b.Ki, ID);
+            for (const int s : U.pend_list) U.pend[(size_t) s] = -1;
+            U.pend_list.clear();
+            for (const int s : U.lru) in[(size_t) s] = 1;
+            for (int s = K.slots - 1; s >= 0; --s)
+                if (K.off[(size_t) s] && !off[(size_t) s]) U.owner[(size_t) s] = -1, U.it[(size_t) s] = U.lru.insert(U.lru.begin(), s), in[(size_t) s] = 1;
+            std::vector<int> take, dst;
+            for (int s = 0; s < K.slots; ++s)
+                if (off[(size_t) s] && !K.off[(size_t) s]) {
+                    if (!in[(size_t) s]) throw std::runtime_error("m5n: the context grows while a read holds its slots");
+                    take.push_back(s), mark[(size_t) s] = 1;
+                }
+            if (take.size() + (size_t) 2 * TK > U.lru.size()) throw std::runtime_error("m5n: no expert slots left for the context");
+            size_t i = 0, j = 0;
+            for (auto it = U.lru.begin(); it != U.lru.end() && i < take.size(); ++it, ++i)
+                if (!mark[(size_t) *it]) dst.push_back(*it);
+            i = 0;
+            for (auto it = U.lru.begin(); it != U.lru.end(); ++i) {
+                const auto at = it++;
+                const int s = *at, key = U.owner[(size_t) s];
+                if (i < take.size() || !mark[(size_t) s] || key < 0) continue;
+                const int d = dst[j++];
+                if (U.owner[(size_t) d] >= 0) U.slot_of.erase(U.owner[(size_t) d]);
+                U.owner[(size_t) d] = key, U.slot_of[key] = d, U.owner[(size_t) s] = -1;
+                U.lru.splice(at, U.lru, U.it[(size_t) d]);   // in its place among the uses
+                CK(cudaMemcpyAsync(K.pool + (size_t) d * HALF_EXP, K.pool + (size_t) s * HALF_EXP, HALF_EXP, cudaMemcpyDeviceToDevice, K.st));
+                ++moved;
+            }
+            for (const int s : take) {
+                if (U.owner[(size_t) s] >= 0) U.slot_of.erase(U.owner[(size_t) s]);
+                U.owner[(size_t) s] = -1;
+                U.lru.erase(U.it[(size_t) s]);
+            }
+            CK(cudaStreamSynchronize(K.st));
+            K.off.swap(off);
+            K.kv_cap = cap, K.kv_top = 0;
+            for (int s = 0; s < K.slots; ++s)
+                if (K.off[(size_t) s]) K.kv_top = s + 1;
+            K.host_dirty = K.mir_dirty = true;
+        }
+        std::fprintf(stderr, "m5n: the context's rows %d -> %d positions, %zu expert slots (%zu halves moved) in %.1f ms\n", was, cap,
+                     M.cards[0].lru.lru.size(), moved / NC, (now_s() - t0) * 1e3);
+    }
+    void kv_need(int n) {   // the next pass writes rows below n
+        if (M.kvgrow && n > M.cards[0].kv_cap && M.cards[0].kv_cap < M.ctx) kv_set(std::min(M.ctx, (n + kv_step - 1) / kv_step * kv_step));
+    }
+    void kv_fit(int n) {   // a prompt that ends at n: room for it and a start of the reply; a much shorter conversation than before gives slots back
+        if (!M.kvgrow) return;
+        const int cap = std::min(M.ctx, (n + kv_step / 4 + kv_step - 1) / kv_step * kv_step), now = M.cards[0].kv_cap;
+        if (cap > now || cap + 2 * kv_step <= now) kv_set(cap);
+    }
+    void lru_empty(Card& K) {   // every slot empty (those under rows in use stay off)
+        Lru& U = K.lru;
+        U.slot_of.clear(), U.lru.clear(), U.init(K.slots);
+        for (int s = 0; s < K.slots; ++s)
+            if (K.off[(size_t) s]) U.lru.erase(U.it[(size_t) s]);
+        K.host_dirty = K.mir_dirty = true;
+    }
     int lm = 6;   // M5N_LM: the most chunks a group (1: chunk by chunk as before; 20 Dec cold reads at 125 W, chunks of 2048: 4k 551 -> 717, 33k 532 -> 642;
                   // 4 until 21 Dec night: 33k 725 -> 746 tok/s, fast reading 1,083 -> 1,125; 9: 750 and 1,142, but a stopped read ends only at a group's end;
                   // 22 Dec, chunks of 4096, 33k: 3 chunks 922 tok/s, 4 940, 6 980, 8 980 (M5N_PF_HALF 1,333, 1,383, 1,445, 1,445; that evening 6 and 9 chunks 1,487 both))
@@ -2551,7 +2657,7 @@ struct Engine {
         const int k = (int) ((bytes + HALF_EXP - 1) / HALF_EXP);
         if (k <= 0) return 0;
         const int top = K.slots - K.pf.held;   // (the slots under a read's own buffers stay theirs)
-        if (k > top / 2) throw std::runtime_error("m5n: a layer-major group needs more than half the expert slots (lower M5N_LM)");
+        if (k > (int) U.lru.size() / 2 || top - k < K.kv_top) throw std::runtime_error("m5n: a read needs more than half the expert slots (a shorter context, or lower M5N_LM / M5N_CHUNK)");
         for (int s = top - k; s < top; ++s) {
             if (U.owner[(size_t) s] >= 0) U.slot_of.erase(U.owner[(size_t) s]);
             U.owner[(size_t) s] = -1;
@@ -2585,8 +2691,9 @@ struct Engine {
             CK(cudaSetDevice(c));
             CK(cudaDeviceSynchronize());   // (no copy into these slots is under way)
             const int TC = std::min(P.TCm, std::max(256, (n + 255) / 256 * 256));
-            const int k = lm_borrow(K, pf_layout(K, M.ctx, TC, pf_half != 0, nullptr));
-            pf_layout(K, M.ctx, TC, pf_half != 0, K.pool + (size_t) (K.slots - k) * HALF_EXP);
+            const int ic = M.kvgrow ? K.kv_cap : M.ctx;
+            const int k = lm_borrow(K, pf_layout(K, ic, TC, pf_half != 0, nullptr));
+            pf_layout(K, ic, TC, pf_half != 0, K.pool + (size_t) (K.slots - k) * HALF_EXP);
             P.held = k;
             h_w16[c] = nullptr;   // (half_alloc: again from w32)
         }
@@ -3485,9 +3592,22 @@ static void mtp_beside(const std::string& model) {
 }
 // the model on both cards: weights, the experts' halves in page-locked RAM, the exchange, the VRAM slots (all free VRAM but
 // 900 MiB, the snapshots' room and `slots` when > 0 aside)
+// M5N_KVGROW: the K/V rows' addresses, one array after the other from the pool's first byte; the bytes
+static size_t kv_place(Model& M, Card& K, bool set) {
+    size_t o = 0;
+    const auto at = [&](int dim) { uint8_t* q = set ? K.pool + o : nullptr; o += ((size_t) M.ctx * dim * 2 + 255) / 256 * 256; return (__half*) q; };
+    for (int il = 0; il < M.nb; ++il) {
+        Block& b = K.B[(size_t) il];
+        if (b.kind != K_MQA) continue;
+        __half *k = at(HD), *v = at(HD), *ki = at(ID);
+        if (set) b.K = k, b.V = v, b.Ki = ki;
+    }
+    return o;
+}
 static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, bool win = false) {
     const double t0 = now_s();
     M.ctx = ctx;
+    M.kvgrow = slots <= 0 && !(env("M5N_KVGROW") && atoi(env("M5N_KVGROW")) == 0);
     if (const char* v = env("M5N_Q8")) g_q8 = atoi(v) != 0;
     // #76: the re-upload has 40 blocks and no nextn_predict_layers; its MTP layer (blk.40.*) comes from mtp-*.gguf through
     // Q4E_EXTRA_GGUF (set beside the model by main() when the file is there)
@@ -3592,18 +3712,29 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
         CK(cudaMemGetInfo(&fr, &tot));
         const size_t margin = (size_t) 900 << 20;
         int s = slots > 0 ? slots : (int) ((fr > margin ? fr - margin : 0) / HALF_EXP);
-        s = std::min(s, M.nmoe * NE);
+        const int kvs = M.kvgrow ? (int) ((kv_place(M, K, false) + HALF_EXP - 1) / HALF_EXP) : 0;   // slots under a full context's rows
+        s = std::min(s, M.nmoe * NE + kvs);
+        if (M.kvgrow && s - kvs < KV_MIN_SLOTS)
+            throw std::runtime_error("a context of " + std::to_string(ctx) + " positions leaves " + std::to_string(std::max(0, s - kvs)) + " expert slots a card (of at least " +
+                                     std::to_string(KV_MIN_SLOTS) + "): the most here is " +
+                                     std::to_string(std::max<long>(0, (long) ((double) (s - KV_MIN_SLOTS) / kvs * ctx)) / 4096 * 4096));
         K.slots = s;
         K.pool = (uint8_t*) dalloc(K, (size_t) s * HALF_EXP);
         K.lru.init(s);
-        std::fprintf(stderr, "m5n: card %d: %.2f GiB of weights, %d expert slots (%.1f %% of %d)\n", c, (K.vram - (size_t) s * HALF_EXP) / 1073741824.0,
+        std::fprintf(stderr, "m5n: card %d: %.2f GiB of weights, %d expert slots (%.1f %% of %d)", c, (K.vram - (size_t) s * HALF_EXP) / 1073741824.0,
                      s, 100.0 * s / (M.nmoe * NE), M.nmoe * NE);
+        if (kvs) std::fprintf(stderr, " in an empty context, %d (%.1f %%) in a full one (%d positions)", s - kvs, 100.0 * (s - kvs) / (M.nmoe * NE), ctx);
+        std::fprintf(stderr, "\n");
     }
     for (int c = 0; c < NC; ++c) {   // the two halves must take the same decisions
         if (M.cards[c].slots != M.cards[0].slots) {
             const int s = std::min(M.cards[0].slots, M.cards[1].slots);
             for (int k = 0; k < NC; ++k) M.cards[k].slots = s, M.cards[k].lru = Lru(), M.cards[k].lru.init(s);
         }
+    }
+    for (int c = 0; c < NC; ++c) {
+        M.cards[c].off.assign((size_t) M.cards[c].slots, 0);
+        if (M.kvgrow) kv_place(M, M.cards[c], true);
     }
     std::fprintf(stderr, "m5n: loaded in %.1f s\n", now_s() - t0);
 }
@@ -3818,6 +3949,7 @@ struct M5nServe : q4e::ServeEngine {
     // the token at the next position on both cards; the greedy next token (head) or -1
     int step(int tok, bool head) {
         const int pos = (int) toks.size();
+        E.kv_need(pos + 1);
         E.set_emb(tok, pos);
         g_pool.both([&](int c) { E.token_any(c, pos, head); });
         return head ? (E.am[0][0] >= E.am[1][0] ? f2i(E.am[0][1]) : f2i(E.am[1][1])) : -1;
@@ -3906,6 +4038,7 @@ struct M5nServe : q4e::ServeEngine {
         ReadPower::Hold power_hold(n);   // M5N_READ_POWER: the higher limit while a long read runs (q4e's)
         int next = -1;
         const int TC = M.cards[0].pf.TCm;
+        E.kv_fit((int) toks.size() + n);
         std::unique_ptr<Engine::ReadHold> hold;
         if (TC > 0 && n >= chunk_min) hold.reset(new Engine::ReadHold(E, n));
         for (int i = 0; i < n;) {
@@ -3970,6 +4103,7 @@ struct M5nServe : q4e::ServeEngine {
             win_n = 0;
             return;
         }
+        E.kv_need((int) toks.size() + n);
         E.run_window(win, (int) toks.size(), n, next);   // K/V rows and GDP states through all n; commit keeps the accepted ones
         std::copy(win, win + n, win_tok);
         win_n = n;
@@ -4146,6 +4280,7 @@ int main(int argc, char** argv) {
     std::vector<std::thread> th;
     bool old = env("M5N_OLD") != nullptr;
     Engine E(M);
+    E.kv_need(ctx);   // (the test program: the whole context's rows from the start)
     if (mtpk > 0) {
         if (M.mtp_il < 0) throw std::runtime_error("M5N_MTP_K needs the GGUF's MTP head (and M5N_MTP not 0)");
         CK(cudaHostAlloc((void**) &E.hembM, (size_t) TWMAX * N * 4, cudaHostAllocPortable));
@@ -4252,9 +4387,7 @@ int main(int argc, char** argv) {
         }
         if (env("M5N_SWEEP_COLD"))   // every run from empty expert slots (cold reads compared in one process, at full CPU clock)
             for (int c = 0; c < NC; ++c) {
-                Lru& U = M.cards[c].lru;
-                U.slot_of.clear(), U.lru.clear(), U.init(M.cards[c].slots);
-                M.cards[c].host_dirty = M.cards[c].mir_dirty = true;
+                E.lru_empty(M.cards[c]);
             }
         const std::string& cfg = sweep[rep];
         if (!cfg.empty()) {

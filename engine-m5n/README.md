@@ -14,9 +14,11 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | 📖 A next turn of 1,046 tokens after 30,000 (server) | **836 tok/s** (649 the day before) | |
 | 📖 A 223,936-token document (server) | **163 s · 1,371 tok/s** | **250 s · 897 tok/s** |
 | 📖 A 459,080-token document (server, 22 Dec) | **6.6 min · 1,164 tok/s** | **9.4 min · 813 tok/s** |
+| 📖 A 733,780-token document (server, `-c 768k`) | **12 min · 1,016 tok/s** | |
 | ✍️ Writing code, short prompt | **104 tok/s** | the same |
+| ✍️ 14 short tasks through the engine's serving mode (code, prose, reasoning, tools), `-c 768k` | **105 tok/s** (96 before at `-c 256k`) | the same |
 | ✏️ Rewriting a Python file with docstrings added (server, the whole reply, drafts from the conversation) | **115 tok/s** | **109 tok/s** (it words the reply differently) |
-| ✍️ Writing after 33,577 / 223,936 / 459,080 tokens | 77 / 77 / 58 (22 Dec) tok/s | the same |
+| ✍️ Writing after 33,577 / 223,936 / 459,080 / 733,780 tokens | 77 / 80 / 58 (22 Dec) / 47 tok/s | the same |
 
 All reads start from empty expert slots, in chunks of 4,096 tokens, layer by layer in groups of up to 6 chunks. Nothing here raises a
 power limit: the reading got faster by doing less work ([how](#how-it-works)). Writing is one token
@@ -29,7 +31,7 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
 | Output | the same as llama.cpp within float error. With the current upload (Q8_0 dense weights, see [the model](#requirements)) prompt logits mean KL 0.0003–0.0022 against llama.cpp on the same file with either [read](#reading-in-fp16-the-default-or-fp32-a-switch) (FP16 or FP32), the same top-1 on 151/152 (code), 40/41 (short prose in another language, not one of the prompts in `tools/prompts`) and 62/64 positions (a 4,198-token document); llama.cpp itself moves that much between the two uploads (its CPU path rounds the activations to 8 bits against Q8_0 weights, `m5n` keeps them in f32), and against llama.cpp on the BF16 upload `m5n` on the Q8_0 one is the closer of the two (top-1 20/20, 39/41, 152/152 against llama.cpp's own 18/20, 38/41, 151/152). With revision `5b23cec` (BF16): KL 0.0001–0.0016, top-1 152/152, 40/41, 62/64 |
 | Writing | one token at a time; ggml-org's current upload keeps its dense weights in Q8_0 and `m5n` reads them as stored (revision `5b23cec` with BF16 dense weights writes about a fifth slower). Sampled replies (temperature 0.7) are as fast as greedy ones: the pick comes from the cards' top-k, the same tokens |
 | Reading | in chunks of 4,096 tokens (2,048 before 22 Dec afternoon), layer by layer, in FP16 with short sums unless `M5N_PF_HALF=0` (FP32); a conversation's next turn reads only its new tokens |
-| Context | **128k, 256k or 512k** with `-c` (see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: with the Q8_0 upload 128k leaves 48 % of the experts in VRAM, 256k 43 %, 512k 31 %. In both long documents above the model found two facts hidden at 5 % and 60 % of the text. 1M would need the K/V split across the cards |
+| Context | **up to 768k** with `-c` (128k by default; see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). The context takes memory only as the conversation grows ([how](#how-it-works)): a short conversation has 54 % of the experts in VRAM whatever `-c` says; a full 128k leaves 48 %, 256k 43 %, 512k 31 %, 768k 20 %. In all three long documents above the model found two facts hidden at 5 % and 60 % of the text. 1M would need the K/V split across the cards |
 | Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
 | Not yet | drafts that always pay (see [verify windows](#how-it-works)); several conversations at once |
 
@@ -40,7 +42,7 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   Partial sums meet in 8-byte words (a count and the float) written card to card over P2P (probed at start; mapped host memory
   otherwise): both cards add card 0's + card 1's, so both hold the same bits.
 - **Experts that do not fit.** 48 GB of experts: each card keeps its half of every expert in page-locked RAM on its own NUMA node
-  and 40–46 % of them in VRAM slots under one LRU (both cards take the same decisions from the same picks). The router reads the
+  and 54 % of them in VRAM slots under one LRU, fewer once the context is long (both cards take the same decisions from the same picks). The router reads the
   block's input before the mixer (the model's shortcut), so a missing half is on its way while the mixer runs; the router, the
   latent down projection and the routed experts run on a second stream beside the mixer, the resident halves at once.
 - **Attention at depth.** The scores of all 8 query heads of a key in one warp over many blocks, the V sum only over the indexer's
@@ -166,6 +168,11 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   under the LRU a read left all the halves of the last ~11 MoE blocks in the slots and none of the first 17's: the first tokens written, and the next turn's read, copied them all over PCIe again.
   Now a block's halves are ranked by how often the block's last chunk picked them, and every block keeps its most used ones. After 33,577 tokens the first 64 tokens hit
   89.5 % instead of 82.8 % and are written at 70 instead of 55 tok/s (77 with the day's other changes); a next turn of 1,046 tokens is read at 836 instead of 647.
+- **The context takes memory as the conversation grows** (`M5N_KVGROW`, 23 Dec, night, the same bits). A position's K/V rows and indexer keys take 10 KB on each card, and
+  the whole `-c` used to be set aside at load: a short chat in a 512k server ran with 31 % of the experts in VRAM. Now the rows' addresses lie inside the expert slots.
+  A slot holds experts until the conversation reaches the rows under it. Then the coldest experts are dropped, and a slot with warmer ones hands them to a slot that lost
+  cold ones (a copy within the card: 1,089 halves in 25 ms before a 224k document). A shorter conversation gives the slots back. The addresses never change, so the kernels and the captured graphs are the ones from before.
+  14 short tasks at `-c 768k` against the build before at `-c 256k`, 512 tokens each (two runs of the old build, four of the new, 125 W): 96 -> **105 tok/s** on average, the tokens the same (also with the rows growing 256 positions at a time).
 - **Verify windows.** Up to 4 tokens through the trunk at once with the one-token path's bits (tested: the same tokens and
   logits). Since 22 Dec a window of 2, 3 or 4 tokens costs 1.5, 1.95 and 2.2 single tokens' time (4 tokens: 3 before): the dense
   products above, the experts with one or two of the window's tokens a tile and x in registers (`k_exp_up_W`, `k_exp_down_W`), the
@@ -314,7 +321,7 @@ We build and test on the P100 (sm_60) only. Two reports from other machines:
 ## Run
 
 ```bash
-# an OpenAI-compatible server on :8080 (loads in ~2 minutes); -c 128k, 256k or 512k (see "Context sizes" below)
+# an OpenAI-compatible server on :8080 (loads in ~2 minutes); -c up to 768k (see "Context sizes" below)
 PY=python3 bash engine-m5n/serve/run_server.sh --model /data/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
     --alias mistral5-nano --host 127.0.0.1 --port 8080 -c 128k \
     --mmproj /data/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf      # (optional: pictures)
@@ -325,19 +332,20 @@ engine-m5n/m5n --model NANO.gguf --tokens prompt.bin --gen 64 [--dump DIR] [--ct
 
 ### Context sizes
 
-`-c` takes `128k` (the default), `256k` or `512k` (or a count of positions from 8,192 to 524,288). Every position takes ~13 KB
-on each card (K/V and the indexer's keys, the same on both cards) from the expert slots, so a longer context leaves fewer
-experts in VRAM and writes a little slower. Measured at 125 W, the current upload (Q8_0 dense weights; BF16 in brackets):
+`-c` takes a count of positions from 8,192 to 786,432, or `128k` (the default), `256k`, `512k`, `768k`. It is a limit, not a price: the context takes its memory
+(10 KB a position on each card, from the expert slots) only as the conversation grows, so a short conversation is as fast at `-c 768k` as at `-c 128k`. What a long one
+costs depends on its own length. Measured at 125 W with the current upload (Q8_0 dense weights):
 
-| `-c` | Experts in VRAM | Writing, short prompt | Long prompts |
-|---|---|---|---|
-| `128k` | 48 % (36) | ~104 tok/s at an 8k context (70–71) | 33,577 tokens read at 1,540 tok/s (test program; 990 in FP32), then 77 tok/s writing (44) |
-| `256k` | 43 % (31) | (54, the first answer after loading) | through the server a 223,936-token document in 163 s (1,371 tok/s; 250 s in FP32), then 77 tok/s writing (52) |
-| `512k` | 31 % (19) | (43, the first answer after loading) | through the server a 459,080-token document in 6.6 min (1,164 tok/s; 9.4 min in FP32), then 58 tok/s writing (42.5) |
+| The conversation's length | Experts in VRAM | Measured |
+|---|---|---|
+| up to 4k | 53 % | ~104 tok/s code (test program); 105 tok/s over 14 short tasks through the serving mode |
+| 33k | 52 % | 33,577 tokens read at 1,540 tok/s (test program; 990 in FP32), then 77 tok/s writing |
+| 224k | 44 % | a 223,936-token document read in 164 s (1,365 tok/s; 250 s in FP32), then 80 tok/s writing |
+| 459k | 34 % | a 459,080-token document read in 6.6 min (1,164 tok/s; 9.4 min in FP32), then 58 tok/s writing (22 Dec, with 31 % of the experts in VRAM) |
+| 734k | 22 % | a 733,780-token document read in 12 min (1,016 tok/s), then 47 tok/s writing |
 
-Both server documents had two facts hidden at 5 % and 60 % of the text; the model found both. Before 21 Dec the indexer made long
-reads much slower (552 s and 27.6 min for the two documents); see [How it works](#how-it-works). The model is trained for 1M (1,048,576), which would need the K/V
-split across the cards.
+All three server documents had two facts hidden at 5 % and 60 % of the text; the model found both every time. After the longest one, the next turn of the conversation was read in 0.4 s. On cards with less memory the server says at load which context still
+fits. `M5N_KVGROW=0` sets the whole context aside at load, as before 23 Dec. The model is trained for 1M (1,048,576), which would need the K/V split across the cards.
 
 ## Checking a change
 
@@ -368,6 +376,7 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 | `M5N_HG`, `M5N_DNR`, `M5N_UP64`, `M5N_RSPLIT` | 2, 1, 1, 1 | the FP16 read: the dense products (2: `k_hgc`, FP16 sums of 128 columns; 3: added up in FP32; 0: cuBLAS Hgemm, one chain); the experts' DOWN by row pairs (0: column pairs); their UP in tiles of 64 picks (0: 32, the same bits); the router's and latents' products split between the cards (2: the FP32 read too, other last bits: cuBLAS takes another kernel for 2,048 tokens or fewer, `bench/mb_pol.cu`; 0: neither) |
 | `M5N_HG3`, `M5N_SASSFIX` | 1, 1 | the FP16 read's dense product with its operands in other register banks (0: `k_hgc`); `M5N_SASSFIX=0` is for `build.sh`: without the register renaming behind ptxas (also where there is no `python3`). The same bits; `bench/mb_pf3.cu` |
 | `M5N_RKEEP`, `M5N_RKEEP_H` | 1, 512 | the experts a read leaves in VRAM: every block's most used ones (0: the last used, as before); a use this many tokens back counts half (128 to 2,048 made no difference). The same bits |
+| `M5N_KVGROW`, `M5N_KV_STEP` | 1, 4096 | the context's K/V rows take expert slots as the conversation grows, this many positions at a time (0: all at load, as before); the same bits. Off with `--slots` |
 | `M5N_GDPB` | 0 | 1: the read's GDP steps 8 tokens at a time (`k_gdp_pre`, `k_gdp_core8`): as close to the recurrence in double precision as the default kernel, another 1.5 % faster at 33k, other last bits; `bench/mb_gdp8.cu` |
 | `M5N_RT_KEEP`, `M5N_RUN_COPY`, `M5N_NQ` | 1, 1, 112 | both reads, the same bits: a group's first picks computed once; neighbouring expert halves in one copy; the indexer's queries a step |
 | `M5N_LM`, `M5N_LM_PF`, `M5N_LM_EVEN` | 6, 1, 1 | up to this many chunks a group read layer by layer (1: chunk by chunk, the same bits; 9 reads another 1 % faster, but a stopped read ends only at a group's end); the next block's experts copied while the group's other chunks run (0: off); the last two groups share the rest evenly (0: off) |
