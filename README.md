@@ -853,5 +853,8 @@ Contributors, thank you: **Keoian** (drafting, kernels and the CPU expert path),
 **ggppdk** (GGUF loading, `--rope-scaling none`), **plutext** (q4e on two M40s), **Neon-Pumpkin** (pictures for Muse Glimmer 1.5), **bicktwister** (the MI25 port,
 [Scream-GFX900](https://github.com/bicktwister/Scream-GFX900)), and everyone who sent numbers from their machines.
 
+Built on this work: **KorbenDallas501**'s [patch for PrismML's llama.cpp fork](https://github.com/KorbenDallas501/Bonsai-2.5-27B-on-a-Tesla-P100),
+which runs the ternary Bonsai 2.5 27B on a single P100 at 57 tok/s (their measurement).
+
 MIT licensed, like Strata: see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). The Coder's expert list is Apache-2.0
 ([third_party/](third_party/)).
