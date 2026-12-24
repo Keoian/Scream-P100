@@ -4095,7 +4095,10 @@ static void engine_env(Engine& E) {
 // ------------------------------------------------------------------ serving (19 Dec): q4e's line protocol (q4e_serve.cpp, unchanged
 // from engine-q4e) with this engine underneath, one conversation, one token a window (no drafts yet). The recurrent states (GDP's
 // S and conv) go back only to a snapshot: one every M5N_SNAP_EVERY positions while a prompt is read and one at each prompt's end
-// (M5N_SNAPS of them a card, the earliest dropped first); K/V rows past a rewind are written again.
+// (M5N_SNAPS of them a card, the earliest dropped first); K/V rows past a rewind are written again. Since 24 Dec other conversations wait in RAM
+// (m5n_park.cuh)
+#include "m5n_park.cuh"
+#include "m5n_vit.cuh"
 struct M5nServe : q4e::ServeEngine {
     Model& M;
     Engine& E;
@@ -4104,14 +4107,184 @@ struct M5nServe : q4e::ServeEngine {
     int pending = -1;
     int snap_every = 4096;
     int chunk_min = 16;   // fewer tokens than this read one at a time (M5N_CHUNK_MIN)
+    Park pk;              // the conversations kept in RAM
+    Stage stage;          // their way there
     struct Snap {
         int pos = -1, buf = -1;
+        Park::Ram ram{};   // its copy there, when it has one
     };
     std::vector<Snap> snaps;
+    std::shared_ptr<Park::Conv> link;   // the parked conversation that this one came from, or went into last
+    int low = 0, pend = 0;              // the rows below `low` are still the ones `link` has; where the last prompt ended
     std::vector<float> hl;
     M5nServe(Model& m, Engine& e, int c) : M(m), E(e), ctx(c), hl((size_t) VOCAB) {
         if (const char* v = env("M5N_SNAP_EVERY")) snap_every = std::max(256, atoi(v));
         if (const char* v = env("M5N_CHUNK_MIN")) chunk_min = std::max(1, atoi(v));
+        for (int il = 0; il < M.nb; ++il)
+            if (M.cards[0].B[(size_t) il].kind == K_MQA) mqa.push_back(il);
+        pk.bytes[0] = mqa.size() * PARK_BB, pk.bytes[1] = NC * snap_bytes(M);
+    }
+    // ------------------------------------------------------------------ conversations kept in RAM (m5n_park.cuh)
+    std::vector<int> mqa;   // the attention blocks
+    void park_setup(long mib) {   // --conversation-cache-mib (0 or less: not given); M5N_PARK_MIB wins
+        if (mib <= 0) mib = 8192;
+        if (const char* v = env("M5N_PARK_MIB")) mib = std::max(0, atoi(v));
+        if (M.cards[0].snapbuf.size() < 6) mib = 0;   // (a conversation comes back with up to 5 of them)
+        pk.budget = (size_t) mib << 20, pk.keep_free = (size_t) (env("M5N_PARK_FREE") ? std::max(0, atoi(env("M5N_PARK_FREE"))) : 6144) << 20;
+        if (const char* v = env("M5N_PARK_MIN")) pk.min_len = std::max(1, atoi(v));
+        if (pk.on()) stage.setup(std::max(pk.bytes[0], pk.bytes[1]));
+        if (pk.on()) std::fprintf(stderr, "m5n serve: other conversations wait in up to %ld MiB of RAM (M5N_PARK_MIB)\n", mib);
+    }
+    long conversation_cache_mib() const override { return (long) (pk.budget >> 20); }
+    void cards_wait() {
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaStreamSynchronize(M.cards[c].st));
+        }
+    }
+    // the rows of positions a .. b - 1 and e's pieces: what the cards copy (parts) and what RAM does (rc: past M5N_KVRAM_ON the K/V rows are there).
+    // Both cards have all rows: saved, one card's are enough (the V rows from card 1, the rest from card 0)
+    void park_rows(const Park::Conv& e, int a, int b, bool save, std::vector<Stage::Part>& parts, RamCopy& rc) {
+        const bool ram = M.cards[0].kv_ram;
+        for (int i = a / PARK_POS; i * PARK_POS < b; ++i) {
+            const int lo = std::max(a, i * PARK_POS), hi = std::min(b, (i + 1) * PARK_POS);
+            parts.push_back({e.rows[(size_t) i]->p, {}});
+            for (size_t m = 0; m < mqa.size(); ++m)
+                for (int j = 0; j < 3; ++j) {
+                    const size_t il = (size_t) mqa[m], row = (size_t) (j == 2 ? ID : HD) * 2, n = (size_t) (hi - lo) * row;
+                    const size_t o = m * PARK_BB + (size_t) j * PARK_KB + (size_t) (lo - i * PARK_POS) * row;
+                    if (ram && j < 2) {
+                        uint8_t *h = parts.back().p + o, *r = (uint8_t*) (j ? M.hV : M.hK)[il] + (size_t) lo * row;
+                        rc.add(save ? h : r, save ? r : h, n);
+                        continue;
+                    }
+                    for (int c = 0; c < NC; ++c) {
+                        if (save && c != (j == 1)) continue;
+                        const Block& bl = M.cards[c].B[il];
+                        parts.back().copy.push_back({c, (uint8_t*) (j == 0 ? bl.K : j == 1 ? bl.V : bl.Ki) + (size_t) lo * row, o, n});
+                    }
+                }
+        }
+    }
+    // the states in snapshot buffer buf (-1: the engine's own, now) and r
+    void park_states(const Park::Ram& r, int buf, std::vector<Stage::Part>& parts) {
+        const size_t n = snap_bytes(M), s = (size_t) GHC * GV * GK * 4, v = (size_t) GCH_C * 3 * 4;
+        parts.push_back({r->p, {}});
+        auto& L = parts.back().copy;
+        for (int c = 0; c < NC; ++c) {
+            size_t o = (size_t) c * n;
+            if (buf >= 0) {
+                L.push_back({c, (uint8_t*) M.cards[c].snapbuf[(size_t) buf], o, n});
+                continue;
+            }
+            for (const Block& b : M.cards[c].B)
+                if (b.kind == K_GDP) L.push_back({c, (uint8_t*) b.S, o, s}), L.push_back({c, (uint8_t*) b.conv_st, o + s, v}), o += s + v;
+        }
+    }
+    void park_copy(const std::vector<Stage::Part>& parts, RamCopy& rc, bool save) {
+        stage.run(parts, save, [&](int c) { return M.cards[c].st; });
+        rc.run();
+        cards_wait();
+    }
+    // the engine's own conversation into the pool: into the one it came from when it only went on from its last prompt's end, else as a new one
+    // (with that one's pieces below the fork). `need` is about to come back: it stays as it is. Both cards idle
+    bool park(const Park::Conv* need) {
+        const double t0 = now_s();
+        const int len = (int) toks.size();
+        const bool same = link && link.get() != need && low >= link->pend;
+        std::vector<Park::Ram> rows;
+        int have = 0;
+        if (link) {
+            have = std::min(low, (int) link->toks.size());
+            rows.assign(link->rows.begin(), link->rows.begin() + (have + PARK_POS - 1) / PARK_POS);
+            if (have % PARK_POS && (!same || rows.back().use_count() > 2)) rows.pop_back(), have -= have % PARK_POS;   // (no one else's piece is written)
+        }
+        std::vector<Snap*> keep;   // the first snapshot and the last three; and the end
+        std::sort(snaps.begin(), snaps.end(), [](const Snap& a, const Snap& b) { return a.pos < b.pos; });
+        for (size_t i = 0; i < snaps.size(); ++i)
+            if (i == 0 || i + 3 >= snaps.size()) keep.push_back(&snaps[i]);
+        const bool end = keep.empty() || keep.back()->pos != len;
+        const size_t np = (size_t) (len + PARK_POS - 1) / PARK_POS;
+        if (np * pk.bytes[0] + (keep.size() + end) * pk.bytes[1] > pk.budget) {
+            std::fprintf(stderr, "m5n serve: a conversation of %d tokens is too long for M5N_PARK_MIB: not kept\n", len);
+            return false;
+        }
+        const auto get = [&](int kind) {
+            Park::Ram r;
+            while (!(r = pk.take(kind)) && pk.drop_one(toks, same ? link.get() : nullptr, need))
+                if (link && !same && std::find(pk.conv.begin(), pk.conv.end(), link) == pk.conv.end()) link.reset();
+            return r;
+        };
+        const int at = have;
+        while (rows.size() < np) {
+            rows.push_back(get(0));
+            if (!rows.back()) break;
+        }
+        std::vector<Park::Ram> st;
+        for (size_t i = 0; i < keep.size() + end && rows.size() == np && rows.back(); ++i) {
+            st.push_back(i < keep.size() && keep[i]->ram ? keep[i]->ram : get(1));
+            if (!st.back()) break;
+        }
+        if (st.size() != keep.size() + end || !st.back()) {
+            std::fprintf(stderr, "m5n serve: no room in RAM for a conversation of %d tokens: not kept\n", len);
+            return false;
+        }
+        std::shared_ptr<Park::Conv> e = same ? link : std::make_shared<Park::Conv>();
+        e->rows = std::move(rows), e->toks = toks, e->pend = pend;
+        std::vector<Park::Snap> sn;
+        std::vector<Stage::Part> parts;
+        RamCopy rc;
+        for (size_t i = 0; i < st.size(); ++i) {
+            const bool own = i == keep.size();
+            if (own || !keep[i]->ram) park_states(st[i], own ? -1 : keep[i]->buf, parts);
+            if (!own) keep[i]->ram = st[i];
+            sn.push_back({own ? len : keep[i]->pos, st[i]});
+        }
+        e->snaps = std::move(sn);
+        park_rows(*e, at, len, true, parts, rc);
+        park_copy(parts, rc, true);
+        if (!same) pk.conv.push_back(e);
+        e->used = ++pk.tick, link = e, low = len;
+        std::fprintf(stderr, "m5n serve: a conversation of %d tokens kept in RAM (%d of them new) in %.0f ms; %zu there, %.1f GB\n", len, len - at, (now_s() - t0) * 1e3,
+                     pk.conv.size(), (pk.held - pk.spare[0].size() * pk.bytes[0] - pk.spare[1].size() * pk.bytes[1]) / 1e9);
+        return true;
+    }
+    // e back on the cards up to position k (one of its snapshots) for a prompt of n tokens
+    void unpark(const std::shared_ptr<Park::Conv>& e, int k, int n) {
+        const double t0 = now_s();
+        E.kv_have = 0;   // (nothing of the rows there now is needed)
+        if (M.cards[0].kv_ram) E.kv_set(0);   // the ring starts empty
+        E.kv_fit(n);
+        toks.assign(e->toks.begin(), e->toks.begin() + k);
+        snaps.clear();
+        std::vector<Stage::Part> parts;
+        RamCopy rc;
+        for (const Park::Snap& x : e->snaps)
+            if (x.pos <= k) {
+                const int buf = (int) snaps.size();
+                park_states(x.r, buf, parts);
+                snaps.push_back(Snap{x.pos, buf, x.r});
+            }
+        park_rows(*e, 0, k, false, parts, rc);
+        park_copy(parts, rc, false);
+        copy_states(snaps.back().buf, false);
+        pending = -1, link = e, low = k, pend = k, e->used = ++pk.tick;
+        std::fprintf(stderr, "m5n serve: a parked conversation is back at %d of its %zu tokens in %.0f ms\n", k, e->toks.size(), (now_s() - t0) * 1e3);
+    }
+    // before a request reads: a parked conversation that holds more of its prompt comes back; the engine's own one is kept when the prompt leaves it
+    // before its last prompt's end (a next turn goes on from there, so nothing moves)
+    void batch_adopt(const int* ids, int n) override {
+        if (!pk.on() || n < 2) return;
+        const int s = Park::common(toks, ids, n - 1);
+        int own = s == (int) toks.size() ? s : 0, k = 0;
+        for (const Snap& x : snaps)
+            if (x.pos <= s) own = std::max(own, x.pos);
+        std::shared_ptr<Park::Conv> e;
+        for (const auto& x : pk.conv)
+            if (const int r = Park::resume(*x, Park::common(x->toks, ids, n - 1)); r > k || (e && r == k && x->used > e->used)) e = x, k = r;
+        const bool back = e && k >= own + pk.min_gain;
+        if (pend - (back ? 0 : own) >= pk.min_len && (int) toks.size() >= pk.min_len) park(back ? e.get() : nullptr);
+        if (back) unpark(e, k, n);
     }
     int vocab() const override { return VOCAB; }
     int max_context() const override { return ctx; }
@@ -4228,6 +4401,67 @@ struct M5nServe : q4e::ServeEngine {
     int image_pad() const override { return 10; }
     int image_width() const override { return N; }
     void set_images(const std::vector<q4e::Image>& images) override { E.imgs = images; }
+    // ------------------------------------------------------------------ a picture's rows on the cards (24 Dec, m5n_vit.cuh)
+    // VIS PIXELS<tab>OUT (paths): PIXELS as m5n_vis --pixels writes it (int32 'SVP1', gx, gy patches, 14; then gy * 14 rows of gx * 14 pixels, 3
+    // normalized floats each); the rows go to OUT as the record GENI reads. The answer: VIS <rows> <ms>, or ERR <why> with nothing changed
+    std::unique_ptr<vit::Vit> vis;
+    std::string own_command(const std::string& line) override {
+        if (line.compare(0, 4, "VIS ") != 0) return "";
+        const double t0 = now_s();
+        std::vector<float> pix, rows;
+        int gx = 0, gy = 0, n = 0, k[NC] = {}, got = 0;
+        std::string out;
+        try {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos) throw std::runtime_error("expected PIXELS<tab>OUT");
+            out = line.substr(tab + 1);
+            if (!M.cards[0].pf.cb) throw std::runtime_error("no chunk reader (M5N_CHUNK=0)");
+            if (!vis) {
+                if (!env("M5N_MMPROJ")) throw std::runtime_error("M5N_MMPROJ (the mmproj GGUF) is not set");
+                vis.reset(new vit::Vit(env("M5N_MMPROJ")));
+            }
+            std::ifstream f(line.substr(4, tab - 4), std::ios::binary);
+            int32_t h[4] = {};
+            if (!f.read((char*) h, 16) || h[0] != 0x31505653 || h[3] != vit::PS) throw std::runtime_error("cannot read the pixels");
+            gx = h[1], gy = h[2];
+            if (const char* why = vit::Vit::bad_grid(gx, gy)) throw std::runtime_error(why);
+            pix.resize((size_t) gx * gy * vit::PIX);
+            if (!f.read((char*) pix.data(), (std::streamsize) (pix.size() * 4))) throw std::runtime_error("short pixels");
+            n = vit::Vit::rows_of(gx, gy);
+            rows.resize((size_t) n * vit::OUT);
+            if (!vis->ram && mem_available() < vis->ram_n + ((size_t) 4 << 30)) throw std::runtime_error("too little free RAM for the encoder's weights");
+            vis->load();
+            for (got = 0; got < NC; ++got) {   // expert slots for the work (both cards idle)
+                Card& K = M.cards[got];
+                CK(cudaSetDevice(got));
+                CK(cudaDeviceSynchronize());
+                k[got] = E.lm_borrow(K, vis->need((gy / 2 + 1) / 2 * 2 * gx, gx * gy));
+            }
+        } catch (const std::exception& ex) {
+            for (int c = 0; c < got; ++c) E.lm_return(M.cards[c], k[c]);
+            return std::string("ERR VIS: ") + ex.what();
+        }
+        g_pool.both([&](int c) {
+            Card& K = M.cards[c];
+            auto& d = vis->dv[c];
+            d.st = K.st, d.cp = K.pf.cps, d.cb = K.pf.cb;
+            vis->run(c, NC, pix.data(), gx, gy, rows.data(), K.pool + (size_t) (K.slots - K.pf.held - k[c]) * HALF_EXP, [&] { E.bar.wait(NC); });
+        });
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaDeviceSynchronize());
+            E.lm_return(M.cards[c], k[c]);
+        }
+        const int32_t h[5] = {0x31455653, n, n, 1, vit::OUT};
+        std::ofstream f(out, std::ios::binary);
+        f.write((const char*) h, sizeof h);
+        f.write((const char*) rows.data(), (std::streamsize) (rows.size() * 4));
+        f.close();
+        if (!f) return "ERR VIS: cannot write the rows";
+        char b[64];
+        std::snprintf(b, sizeof b, "VIS %d %.0f", n, 1000 * (now_s() - t0));
+        return b;
+    }
 
     // the token at the next position on both cards; the greedy next token (head) or -1
     int step(int tok, bool head) {
@@ -4307,6 +4541,7 @@ struct M5nServe : q4e::ServeEngine {
         }
         snaps.erase(std::remove_if(snaps.begin(), snaps.end(), [&](const Snap& s) { return s.pos > kept; }), snaps.end());
         toks.resize((size_t) kept);
+        low = std::min(low, kept);
         std::fprintf(stderr, "m5n serve: back to position %d (asked %d), %zu snapshots kept\n", kept, p, snaps.size());
         return kept;
     }
@@ -4333,7 +4568,7 @@ struct M5nServe : q4e::ServeEngine {
         if (hd[0] != 0x6d356e31 || hd[3] != M.nb || hd[1] > ctx) throw std::runtime_error(std::string(path) + ": not a state of this model and context");
         toks.resize((size_t) hd[1]), snaps.resize((size_t) hd[2]);
         io(toks.data(), toks.size() * 4);
-        io(snaps.data(), snaps.size() * sizeof(Snap));
+        for (Snap& sn : snaps) io(&sn.pos, 4), io(&sn.buf, 4);
         if (!save) E.kv_have = 0, E.kv_fit((int) toks.size());
         const bool ram = M.cards[0].kv_ram;
         for (const Snap& sn : snaps)
@@ -4345,12 +4580,19 @@ struct M5nServe : q4e::ServeEngine {
                     else rows(0, NC - 1, [&](int c) { const Block& b = M.cards[c].B[(size_t) il]; return (uint8_t*) (j == 0 ? b.K : j == 1 ? b.V : b.Ki); }, toks.size() * (j == 2 ? ID : HD) * 2);
         CK(cudaFreeHost(h));
         std::fclose(f);
-        if (!save)
+        if (!save) {
             for (const Snap& sn : snaps)
                 if (sn.pos == (int) toks.size()) copy_states(sn.buf, false);
+            pend = (int) toks.size();
+        }
         std::fprintf(stderr, "m5n serve: a conversation of %zu tokens %s in %.1f s\n", toks.size(), save ? "saved" : "loaded", now_s() - t0);
     }
     int prefill(const int* ids, int n, const std::function<bool(int)>& chunk_done) override {
+        const int next = read_prompt(ids, n, chunk_done);
+        pend = (int) toks.size();
+        return next;
+    }
+    int read_prompt(const int* ids, int n, const std::function<bool(int)>& chunk_done) {
         pending = -1;
         if (const char* lf = env("M5N_LIVE"))   // (tests: NAME=VALUE lines read again before every prompt)
             if (std::FILE* f = std::fopen(lf, "r")) {
@@ -4559,6 +4801,7 @@ static int serve_main(int argc, char** argv) {
     if (chunk > 0) CK(cudaHostAlloc((void**) &E->hembT, (size_t) chunk * N * 4, cudaHostAllocPortable));
     if (win) CK(cudaHostAlloc((void**) &E->hembW, (size_t) TWMAX * N * 4, cudaHostAllocPortable));
     M5nServe S(*M, *E, a.max_ctx);
+    S.park_setup(a.cache_mib);
     if (env("M5N_STATE_LOAD")) S.state_io(env("M5N_STATE_LOAD"), false);
     if (win) S.wmax = TWMAX;
     if (win && M->mtp_il >= 0) {

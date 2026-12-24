@@ -35,8 +35,9 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
 | Writing | one token at a time; ggml-org's current upload keeps its dense weights in Q8_0 and `m5n` reads them as stored (revision `5b23cec` with BF16 dense weights writes about a fifth slower). Sampled replies (temperature 0.7) are as fast as greedy ones: the pick comes from the cards' top-k, the same tokens |
 | Reading | in chunks of 4,096 tokens (2,048 before 22 Dec afternoon), layer by layer, in FP16 with short sums unless `M5N_PF_HALF=0` (FP32); a conversation's next turn reads only its new tokens |
 | Context | **up to 1M** (1,048,576 positions, the model's own limit) with `-c` (128k by default; see [Context sizes](#context-sizes)). The context takes memory only as the conversation grows ([how](#how-it-works)): a short conversation has 54 % of the experts in VRAM whatever `-c` says, a full 128k leaves 48 %. Past 128k the K/V rows move to RAM, so 512k still leaves 48 %, 768k 46 % and 1M 43 %. In all the long documents above the model found two facts hidden at 5 % and 60 % of the text |
-| Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
-| Not yet | drafts that always pay (see [verify windows](#how-it-works)); several conversations at once |
+| Pictures | with the model's mmproj, **encoded on the cards** since 24 Dec: 1,034 rows (the default limit is 1,024 merged patches) in **1.9 s**, 90 s on 14 CPU threads before; then read like text. A later turn with the same picture reuses it ([how](#how-it-works)) |
+| Conversations | one is answered at a time; **the others wait in RAM** and go on where they stopped: 26k tokens are back in 0.1 s, 224k in 0.6 s (a 165 s read before), every reply the same to the last character ([how](#how-it-works)) |
+| Not yet | drafts that always pay (see [verify windows](#how-it-works)); several conversations answered at once |
 
 ## How it works
 
@@ -190,6 +191,15 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
     while the last ones are added up (45 -> 34 µs), and a token's new rows stored by one kernel instead of three (9.7 -> 3.5 µs).
   Three replies in a row, the build before and this one: 82 -> **91 tok/s** after 224k tokens, 70 -> **85** after 466k, 52 -> **79** after 734k; every text the same to the last character.
   `bench/mb_kv.cu` and `bench/mb_at.cu` check the bits and time the kernels on one card.
+- **Other conversations wait in RAM** (`M5N_PARK_MIB`, 24 Dec, the same bits; `src/m5n_park.cuh`). The engine holds one conversation. A request of another one (a second chat, an agent's
+  helper, a title for the chat) used to push it out, and its next turn read everything again. Now, when a prompt leaves the conversation before the end of its last prompt, its K/V rows and
+  indexer keys (10 KB a position) and up to five snapshots of the recurrent states (32 MB each) go to RAM first, and a prompt that goes on from a waiting conversation gets it back before
+  it is read. A normal next turn moves nothing; a conversation parked before adds only its new rows; branches of one share the pieces of 4,096 positions before the fork.
+  - The budget is 8 GB (about 750k tokens in all), and parking leaves 6 GB of the machine's RAM free. When it is full, first an older form of the same conversation goes, then the one not used for the longest time;
+    that one is read again on its next turn, as before.
+  - Three conversations of 10-27k tokens in turns, a branch and a short question in between, against the same ones one after the other: all 11 replies the same to the last character, with the K/V rows on the
+    cards and in RAM. A 224k one goes to RAM in 0.9 s the first time and comes back in 0.6 s.
+  - The RAM is plain memory; the copies pass through two page-locked buffers of 40 MB. Page-locking the pool itself took ~80 ms for every 40 MB beside the 48 GB of page-locked experts (4.7 s for the 224k conversation).
 - **Verify windows.** Up to 4 tokens through the trunk at once with the one-token path's bits (tested: the same tokens and
   logits). Since 22 Dec a window of 2, 3 or 4 tokens costs 1.5, 1.95 and 2.2 single tokens' time (4 tokens: 3 before): the dense
   products above, the experts with one or two of the window's tokens a tile and x in registers (`k_exp_up_W`, `k_exp_down_W`), the
@@ -221,12 +231,17 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   front of it: the GGUF's own Jinja chat template, llama.cpp's tokenizer as a resident process (`serve/m5n_tok.cpp`),
   `[THINK]` as `reasoning_content`, `[TOOL_CALLS]name[ARGS]{...}` as tool calls, and llama-server's `/health`, `/props`,
   `/slots`, `/tokenize`, `/apply-template`.
-- **Pictures** (`--mmproj`). `data:` URL pictures in the messages go to `serve/m5n_vis`, llama.cpp's mtmd with the model's
-  Pixtral-style encoder on the CPU (the cards hold the model): a picture becomes its encoder rows (each row of patches, then an
-  `[IMG_BREAK]` row) and `[IMG_END]`. The server puts a run of `[IMG]` tokens in its place and sends the rows with q4e's GENI
-  request; the engine reads a picture cell's row as that position's input vector. Each picture is encoded once (cached by its
-  hash, and `img_keys` let a later turn's prefix match it). `--vis-max-tokens` (1024) scales big pictures down, since the CPU
-  encode takes about 60 ms a row.
+- **Pictures** (`--mmproj`; on the cards since 24 Dec, `src/m5n_vit.cuh`). `data:` URL pictures in the messages go to `serve/m5n_vis`, which scales and normalizes them as llama.cpp's mtmd does. The engine
+  runs the model's Pixtral-style encoder over them (30 blocks of width 2,048): a picture becomes its encoder rows (each row of the grid, then an `[IMG_BREAK]` row) and `[IMG_END]`. The server puts a
+  run of `[IMG]` tokens in its place and sends the rows with q4e's GENI request; the engine reads a picture cell's row as that position's input vector. Each picture is encoded once (cached by its
+  hash, and `img_keys` let a later turn's prefix match it).
+  - The encoder's weights (1.83 GB) stay in page-locked RAM from the first picture on, not in VRAM. A block at a time crosses PCIe while the block before it computes; the work lies in expert slots borrowed for
+    the picture (~0.5 GB a card). Each card takes half of the grid's rows and gives the other its K and V rows in every block.
+  - 431 rows (644×504) take 0.7 s, 1,034 rows 1.9 s. The first picture also loads the weights (8 s here). On the CPU (14 threads) it was 26 and 88-101 s.
+  - The arithmetic is FP32. mtmd's CPU path rounds the activations to 8 bits for the Q8_0 weights, which moves a row by 2 % (median) from mtmd with the same weights in F32; the cards' rows are 0.08 % off, as far as
+    mtmd's own two attention paths are from each other. Asked for 23 values in two infographics and a newspaper page, the model got 23 right with the cards' rows and 23 with the CPU's.
+  - `--vis-on cpu` (or `M5N_VIS_ON=cpu`) encodes on the CPU as before. The server also does that by itself when the cards cannot (no VRAM or RAM to spare, a grid of a single row).
+  - `--vis-max-tokens` (1,024) scales big pictures down.
 
 ## Reading in FP16 (the default) or FP32 (a switch)
 
@@ -283,7 +298,8 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 ## Requirements
 
 - Two Tesla P100 16 GB, CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
-  (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB.
+  (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB. Conversations that wait take up to 8 GB more, as long as 6 GB stay free
+  (`M5N_PARK_MIB=0`: none), pictures 1.8 GB from the first one on.
 - The model: ggml-org's `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` from `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on
   Hugging Face, under the Mistral 5 Ecosystem Open-Weight License. For pictures also
   `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (1.83 GB, the same repository). Which upload:
@@ -343,6 +359,8 @@ PY=python3 bash engine-m5n/serve/run_server.sh --model /data/NemoChonk-Nano-95B-
     --alias mistral5-nano --host 127.0.0.1 --port 8080 -c 128k \
     --mmproj /data/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf      # (optional: pictures)
 python3 engine-m5n/serve/test_picture.py 8080 picture.jpg               # a picture, then the next turn
+python3 engine-m5n/serve/test_turns.py 8080 text.txt one.json one        # three conversations one after the other,
+python3 engine-m5n/serve/test_turns.py 8080 text.txt mix.json turns one.json   # then in turns: the same replies?
 # the test program: token ids (int32) in, greedy tokens out
 engine-m5n/m5n --model NANO.gguf --tokens prompt.bin --gen 64 [--dump DIR] [--ctx 8192]
 ```
@@ -433,6 +451,8 @@ To test writing deep in a conversation without reading it every time, `M5N_STATE
 | `M5N_VIS_THREADS`, `M5N_VIS_MAX_TOKENS` | 14, 1024 | the server's picture encoder: CPU threads, a picture's most rows |
 | `M5N_XCHG=host` | P2P | the exchange through mapped host memory, the chunk reader's bigger copies staged through host memory by the driver (33,577 tokens at 764 instead of 775 tok/s): chosen by itself where a test store or copy between the cards does not arrive (an IOMMU in the way, [#78](https://github.com/Megla123/Scream-P100/pull/78)); `fail`: the same, as if the test had failed. The same bits |
 | `M5N_SNAPS`, `M5N_SNAP_EVERY` | 12, 4096 | snapshots of the recurrent states for prefix reuse |
+| `M5N_PARK_MIB`, `M5N_PARK_FREE`, `M5N_PARK_MIN` | 8192, 6144, 1024 | MiB of RAM for the conversations that wait (0: none, as before 24 Dec), the MiB of the machine's RAM parking leaves free, the shortest prompt kept |
+| `M5N_VIS_ON`, `M5N_VIS_MAX_TOKENS`, `M5N_VIS_THREADS` | cards, 1024, 14 | where pictures are encoded (`cpu`: by `m5n_vis`), the most merged patches a picture gets, the CPU encoder's threads |
 | `M5N_MTP`, `M5N_MTP_ROWS` | head loaded (`run_server.sh`: 0), 1024 | 0: skip the MTP head (saves 1.7 GB RAM and some VRAM); the head's own short memory in positions |
 | `M5N_EFFORT`, `M5N_TEMP`, `M5N_TOP_P` | high, 0.7, 0.95 | the server's defaults when a request sets none |
 | `M5N_WIN`, `M5N_DRAFTS`, `M5N_MTP_K`, `M5N_SWEEP`, `M5N_OLD` | – | the test program: verify windows, known drafts, MTP drafts, several runs, phase 1 kernels |
@@ -472,8 +492,8 @@ raises `min_perf_pct` to 100 while a card works and puts the floor back after 60
 ## Files
 
 `src/m5n.cu` (loader, both cards, the token / chunk / window paths, serving), `src/m5n_kern.cuh` (one-token kernels),
-`src/m5n_pf.cuh` (chunk kernels), `src/m5n_win.cuh` (window and MTP kernels), `src/m5n_power.hpp` (read power, from
-`engine-q4e`), `src/gguf_min.*` and `src/q4e_serve.*` (from `engine-q4e`), `serve/` (server, tokenizer, picture encoder `m5n_vis.cpp`, tests; `test_lm.py`: a long document twice, the second going back to a snapshot), `tools/`
+`src/m5n_pf.cuh` (chunk kernels), `src/m5n_win.cuh` (window and MTP kernels), `src/m5n_park.cuh` and `src/m5n_ram.cuh` (conversations in RAM), `src/m5n_vit.cuh` (the picture encoder), `src/m5n_power.hpp` (read power, from
+`engine-q4e`), `src/gguf_min.*` and `src/q4e_serve.*` (from `engine-q4e`), `serve/` (server, tokenizer, picture preparation and CPU encoder `m5n_vis.cpp`, tests; `test_lm.py`: a long document twice, the second going back to a snapshot), `tools/`
 (reference, comparison, sweeps; `nll.py`: how well two ways to read predict real texts, the table in [Reading in FP16 or FP32](#reading-in-fp16-the-default-or-fp32-a-switch); `trace_gaps.py` and `trace_tokens.py` read `nvprof --print-gpu-trace --csv` files: a chunk
 read's idle gaps, the last tokens' timeline; `trace_timeline.py` and `trace_idle.py` the same for writing: each card's busy
 and idle time a token, each kernel's time alone on the card, and the idle gaps by the kernels around them; `sim_cache*.py`

@@ -113,6 +113,12 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
     overflows in FP16 on Pascal, and llama.cpp's BF16 accumulation alone does not cure it there (median cosine 0.90 against the CPU's rows,
     0.999 with cuBLAS in F32).
   - It needs llama.cpp `b4db4ebf8` or newer.
+- **24 Dec 2026 (morning):** 🌀 **Mistral 5 Nano: conversations that wait in RAM, and pictures on the cards.** At 125 W.
+    - **Conversations** (`M5N_PARK_MIB`, `src/m5n_park.cuh`): a prompt of another conversation no longer throws the present one away. Its K/V rows, indexer keys and snapshots go to RAM (10 KB a token, 8 GB by
+      default) and come back with its next turn: 10k tokens in 0.05 s, 26k in 0.1, 224k in 0.6 s, which were reads of 7, 17 and 165 s. Three conversations in turns, a branch and short questions in between: all 11 replies the
+      same to the last character as one after the other.
+    - **Pictures** (`src/m5n_vit.cuh`): the model's encoder runs on the two cards, FP32, its weights in RAM and the work in borrowed expert slots. 431 rows 26 -> **0.7 s**, 1,034 rows 88 -> **1.9 s**. The rows are closer to the F32
+      encoder's than the CPU path's (0.08 % off against 2 %); on 23 questions about three pictures the answers were right 23 times, with the CPU's rows 23. `--vis-on cpu`: as before.
 - **24 Dec 2026:** 🌀 **Mistral 5 Nano: writing no longer collapses in a long conversation, and 1M of context.** Three changes on the writing path, all with the same bits: past 128k the K/V rows live in
   page-locked RAM with a ring cache of 32,768 rows a block on each card (`M5N_KVRAM`: 46 % of the experts in VRAM at 734k instead of 22 %); each card searches half of the positions (`M5N_IDXS`); the attention's
   small kernels were rewritten (`M5N_ATT3`, `src/m5n_att.cuh`), which helps every conversation past 2,048 tokens.

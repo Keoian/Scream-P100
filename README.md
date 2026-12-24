@@ -645,6 +645,7 @@ engine-mg/serve/run_server.sh --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --draf
 Mistral AI's Mistral 5 Nano preview (95.2B parameters, 6.7B active, MXFP4 experts) runs on `m5n` (`engine-m5n/`), written
 from scratch for two P100: every layer on both cards, the 48 GB of experts in page-locked RAM with 54 % of them cached in
 VRAM. Its context goes up to 1M, the model's own limit, and takes memory only as the conversation grows: past 128k the conversation's K/V rows live in RAM, so 48 % of the experts are still in VRAM at 512k and 43 % at 1M. Its output matches llama.cpp within float error (prompt logits KL 0.0003-0.0022 on the current upload).
+It answers one conversation at a time; the others wait in RAM and are back in well under a second. Pictures are encoded on the cards, 1.9 s for a big one.
 
 | At 125 W in both columns, its own prompts, cold expert cache | FP16 (default) | `M5N_PF_HALF=0` (FP32) |
 |---|---:|---:|
@@ -798,6 +799,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 24 Dec 2026 (morning) | 🌀 **Mistral 5 Nano keeps several conversations and sees pictures in two seconds.** A conversation that another one interrupts waits in RAM (8 GB by default) and goes on where it stopped: 224k tokens are back in **0.6 s** instead of a 165 s read, every reply the same to the last character. Pictures are encoded on the cards instead of the CPU: a 1,034-row picture in **1.9 s** (90 s before), without taking VRAM from the experts for longer than that ([more](engine-m5n/README.md#how-it-works)) |
 | 24 Dec 2026 | 🌀 **Mistral 5 Nano writes much faster in long conversations, and takes up to 1M of context.** After 224k tokens 82 -> **91 tok/s**, after 466k 70 -> **85**, after 734k 52 -> **79**, at 125 W and every text the same to the last character. Past 128k the conversation's K/V rows move to RAM and leave the VRAM to the experts; the two cards share the search over the conversation. A 1,037,421-token document is read in 19.6 min and both facts hidden in it are found ([more](engine-m5n/README.md#context-sizes)) |
 | 23 Dec 2026 | 🖼️ **Muse Glimmer 1.5 reads pictures** (Neon-Pumpkin, #85): `--mmproj` with the model's own picture encoder, on the CPU or on a spare third CUDA card. On our two P100s the titles and numbers of a dense 1600×900 infographic came back right; the CPU takes 99 s for it, a second question about it 2.4 s. Text replies are unchanged ([more](engine-mg/README.md#serving-serve)) |
 | 23 Dec 2026 | 🌀 **Mistral 5 Nano** takes up to **768k** of context, and a long limit no longer slows a short chat: the context takes its memory from the expert cache only as the conversation grows. 14 short tasks at `-c 768k` write at **105 tok/s** (96 before at `-c 256k`) with the same tokens at 125 W; a 733,780-token document is read in 12 min and both facts hidden in it are found ([more](engine-m5n/README.md#context-sizes)) |
