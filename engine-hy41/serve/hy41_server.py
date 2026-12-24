@@ -13,13 +13,18 @@ llama-server client asks: /health (503 while the engine loads), /props, /slots, 
   none / off / no_think -> no thinking, anything else -> thinking; none given: HY41_EFFORT (high).
 - Drafts: HY41_SPEC (up to 7) drafts a window from the model's own drafter (DFly 2.1, in the weights folder), HY41_LOOKUP (up to 7) from the
   conversation itself; the engine checks them (the reply is the same without them, only slower); 0: none.
+- Pictures (image_url parts with data: URLs; needs numpy and pillow): scaled as the model's own processor does it, encoded by the engine on the cards, up to
+  2,048 x 2,048 pixels or --image-max-tokens rows each. The last ones are kept, so a conversation's next turn sends them without a second encode.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: HY41_TEMP (0.9) and HY41_TOP_P (1.0), the
   model card's values.
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
 """
 import argparse
+import base64
 import codecs
 import ctypes
+import hashlib
+import io
 import json
 import os
 import queue
@@ -27,8 +32,10 @@ import re
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -51,6 +58,7 @@ ap.add_argument("--model", required=True)
 ap.add_argument("-c", "--ctx", type=ctx_arg, default=65536, help="64k (default), 128k, .. or a count of positions")
 ap.add_argument("--engine", required=True, help="engine-hy41's hy41")
 ap.add_argument("--no-webui", action="store_true")
+ap.add_argument("--image-max-tokens", type=int, default=4160, help="a picture's most rows (a larger one is scaled down); 4160 is the model's own limit")
 A, _unknown = ap.parse_known_args()
 
 import jinja2  # noqa: E402
@@ -77,6 +85,7 @@ _added = TK.get_added_tokens_decoder()
 _named = {t.content.split(":")[0].rstrip(">").rstrip("\uff5c"): i for i, t in _added.items()}   # "<think" for <think:opensource>
 EOS = _named["<\uff5chy_end"]
 T_THINK, T_THINK_END = _named["<think"], _named["</think"]
+T_PIC = _named["<\uff5chy_image\u2581pad"]   # a picture's place: the template writes one, the prompt holds as many as it has rows
 T_CALLS, T_CALLS_END, T_CALL, T_CALL_END = _named["<tool_calls"], _named["</tool_calls"], _named["<tool_call"], _named["</tool_call"]
 T_KEY, T_KEY_END, T_VAL, T_VAL_END = _named["<arg_key"], _named["</arg_key"], _named["<arg_value"], _named["</arg_value"]
 bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
@@ -116,30 +125,49 @@ _env.globals["raise_exception"] = _raise
 TMPL = _env.from_string(TEMPLATE)
 
 
-def _text(c):
-    """A message's content as the template takes it: one string."""
+PICTURE = ("image_url", "image", "input_image")
+
+
+def picture_bytes(p):
+    """the bytes of an image part"""
+    v = p.get("image_url", p.get("image", p.get("url")))
+    v = v.get("url") if isinstance(v, dict) else v
+    if not isinstance(v, str) or not v.startswith("data:") or ";base64," not in v[:200]:
+        raise ValueError("pictures are taken as base64 data: URLs only")
+    try:
+        return base64.b64decode(v.split(",", 1)[1])
+    except ValueError as ex:
+        raise ValueError(f"a picture's data: URL is not base64: {ex}")
+
+
+def _text(c, pics=None):
+    """A message's content as the template takes it: one string, or with pictures a list of parts (their bytes go to pics)."""
     if c is None or isinstance(c, str):
         return c or ""
     if not isinstance(c, list):
         return json.dumps(c, ensure_ascii=False)
-    out = []
+    out, n = [], 0
     for p in c:
         if not isinstance(p, dict):
             out.append(str(p))
-        elif p.get("type") in ("image_url", "image", "input_image"):
-            raise ValueError("this model takes no pictures")
+        elif p.get("type") in PICTURE:
+            if pics is None:
+                raise ValueError("pictures are taken in user messages only")
+            pics.append(picture_bytes(p))
+            out.append({"type": "image"})
+            n += 1
         elif p.get("type") != "thinking":
             out.append(p.get("text") or "")
-    return "\n".join(out)
+    return [p if isinstance(p, dict) else {"type": "text", "text": p} for p in out] if n else "\n".join(out)
 
 
-def clean_messages(messages):
+def clean_messages(messages, pics=None):
     out = []
     for m in messages or []:
         if not isinstance(m, dict):
             continue
         role = m.get("role") or "user"
-        x = {"role": "system" if role == "developer" else role, "content": _text(m.get("content"))}
+        x = {"role": "system" if role == "developer" else role, "content": _text(m.get("content"), pics if role == "user" else None)}
         if role == "assistant":
             x["reasoning_content"] = m.get("reasoning_content") or m.get("reasoning") or ""
             calls = []
@@ -182,10 +210,10 @@ def functions(tools):
     return [t.get("function", t) for t in tools or [] if isinstance(t, dict) and t.get("type", "function") == "function"]
 
 
-def render(messages, tools, effort):
+def render(messages, tools, effort, pics=None):
     tl = [{"type": "function", "function": {"name": f.get("name"), "description": f.get("description") or "",
                                             "parameters": f.get("parameters") or {}}} for f in functions(tools)]
-    return TMPL.render(messages=clean_messages(messages), tools=tl or None, reasoning_effort=effort, add_generation_prompt=True)
+    return TMPL.render(messages=clean_messages(messages, pics), tools=tl or None, reasoning_effort=effort, add_generation_prompt=True)
 
 
 def _pdeath():
@@ -209,7 +237,7 @@ class Engine:
             if len(g) != 1:
                 sys.exit(f"hy41_server: HY41_ENGRAM names no Engram table, and {A.model} holds {len(g)} .gguf files, not one")
             os.environ["HY41_ENGRAM"] = os.path.join(A.model, g[0])
-        cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)]
+        cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx), "--vision"]
         if LOOKUP > 0:
             cmd += ["--lookup", str(LOOKUP)]
         if SPEC > 0:
@@ -249,7 +277,118 @@ class Engine:
 ENGINE = None
 
 
-def gen_line(ids, mx, body):
+# ------------------------------------------------------------------ pictures: the pixels here, the encoder in the engine (its VIS command)
+class Pictures:
+    KEEP = 24   # pictures kept for a conversation's next turns
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="hy41-pic-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+        self.c = {}   # sha -> [rows, pixels file, rows file]; insertion order = age
+        self.mu = threading.Lock()
+
+    def _pixels(self, data, name):
+        try:
+            import numpy as np
+            from PIL import Image, ImageOps
+        except ImportError:
+            raise ValueError("pictures need numpy and pillow (pip install numpy pillow)")
+        try:
+            im = Image.open(io.BytesIO(data))
+            im.load()
+        except Exception as ex:
+            raise ValueError(f"cannot read a picture: {ex}")
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:   # what shines through is white
+            im = im.convert("RGBA")
+            im = Image.alpha_composite(Image.new("RGBA", im.size, (255, 255, 255, 255)), im)
+        im = im.convert("RGB")
+        w, h = im.size
+        if max(w, h) > 200 * min(w, h):
+            raise ValueError("a picture's sides differ more than 200 times")
+        # the model's own processor: sides of whole 32s, 64 x 64 to 2048 x 2048 pixels in all, bicubic
+        most = min(2048 * 2048, max(4096, 1024 * A.image_max_tokens))
+        while True:
+            H, W = max(32, round(h / 32) * 32), max(32, round(w / 32) * 32)
+            if H * W > most:
+                b = (h * w / most) ** 0.5
+                H, W = max(32, int(h / b / 32) * 32), max(32, int(w / b / 32) * 32)
+            elif H * W < 4096:
+                b = (4096 / (h * w)) ** 0.5
+                H, W = -int(-h * b // 32) * 32, -int(-w * b // 32) * 32
+            H = max(H, 64)   # (each card takes a row of the grid)
+            if (H // 32) * (W // 32 + 1) <= max(A.image_max_tokens, 64) or most <= 4096:
+                break
+            most = int(most * 0.95)
+        x = np.asarray(im.resize((W, H), Image.BICUBIC), np.float32) / 127.5 - 1
+        with open(name, "wb") as f:
+            f.write(struct.pack("<4i", 0x31505653, W // 16, H // 16, 16))
+            x.tofile(f)
+        return (H // 32) * (W // 32 + 1)
+
+    def prepare(self, data):
+        """the picture's key and how many rows it has"""
+        sha = hashlib.sha256(data).hexdigest()
+        with self.mu:
+            if sha in self.c:
+                self.c[sha] = self.c.pop(sha)
+            else:
+                pix = os.path.join(self.dir, sha + ".svp")
+                self.c[sha] = [self._pixels(data, pix), pix, None]
+            return sha, self.c[sha][0]
+
+    def rows(self, keys, datas):
+        """the file for GENI, the pictures' rows in prompt order; the caller holds LOCK (the engine is free)"""
+        out = os.path.join(self.dir, "prompt.sve")
+        with open(out, "wb") as f:
+            for sha, data in zip(keys, datas):
+                self.prepare(data)   # (it may have been dropped while this request waited)
+                p = self.c[sha]
+                if not p[2]:
+                    r = os.path.join(self.dir, sha + ".sve")
+                    ENGINE.send(f"VIS {p[1]}\t{r}")
+                    a = ENGINE.line(120) or "ERR no answer"
+                    if not a.startswith("VIS "):
+                        raise RuntimeError("engine: " + a)
+                    print(f"hy41_server: a picture, {p[0]} rows in {a.split()[2]} ms", file=sys.stderr, flush=True)
+                    os.unlink(p[1])
+                    p[1], p[2] = None, r
+                with open(p[2], "rb") as g:
+                    f.write(g.read())
+        with self.mu:
+            for sha in [k for k in self.c if k not in keys][:max(0, len(self.c) - self.KEEP)]:
+                for n in self.c.pop(sha)[1:]:
+                    if n and os.path.exists(n):
+                        os.unlink(n)
+        return out
+
+    def end(self):
+        for n in os.listdir(self.dir):
+            os.unlink(os.path.join(self.dir, n))
+        os.rmdir(self.dir)
+
+
+PICS = None
+
+
+def prompt_ids(text, pics):
+    """The prompt's token ids; a picture's place becomes as many as it has rows. Also the pictures' keys."""
+    ids = ids_of(text)
+    if ids.count(T_PIC) != len(pics):
+        raise ValueError("the text holds the model's own mark for a picture")
+    if not pics:
+        return ids, []
+    out, keys, at = [], [], iter(pics)
+    for i in ids:
+        if i == T_PIC:
+            sha, n = PICS.prepare(next(at))
+            keys.append(sha)
+            out += [i] * n
+        else:
+            out.append(i)
+    return out, keys
+
+
+def gen_line(ids, mx, body, rows=None, keys=()):
     kv = []
 
     def num(key, name, conv=float):
@@ -273,6 +412,9 @@ def gen_line(ids, mx, body):
     num("presence_penalty", "penalty_present")
     num("repeat_last_n", "penalty_last_n", int)
     num("seed", "seed", int)
+    if rows:
+        kv.append("img_keys=" + ",".join(k[:16] for k in keys))
+        return f"GENI {mx} {' '.join(kv)} {rows} {','.join(map(str, ids))}"
     return f"GEN {mx} {' '.join(kv)} {','.join(map(str, ids))}".replace("  ", " ")
 
 
@@ -470,7 +612,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/props":
             return self._send(200, {"default_generation_settings": {"n_ctx": A.ctx, "params": {"temperature": TEMP_DEFAULT}},
                                     "total_slots": 1, "model_path": A.model, "model_alias": A.alias, "chat_template": TEMPLATE,
-                                    "build_info": "hy41", "modalities": {"vision": False, "audio": False}})
+                                    "build_info": "hy41", "modalities": {"vision": True, "audio": False}})
         if path == "/slots":
             st = STATE
             reading = st["busy"] and not st["n_decoded"]
@@ -502,7 +644,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/tokenize":
                 return self._send(200, {"tokens": ids_of(body.get("content") or "")})
             if path == "/apply-template":
-                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body))})
+                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), [])})
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         if path in ("/v1/chat/completions", "/chat/completions"):
@@ -516,7 +658,8 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             effort = effort_of(body)
-            ids = ids_of(render(body.get("messages") or [], tools, effort))
+            pics = []
+            ids, keys = prompt_ids(render(body.get("messages") or [], tools, effort, pics), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -557,7 +700,7 @@ class H(BaseHTTPRequestHandler):
                 acquired = LOCK.acquire(timeout=1)
             STATE.update(busy=True, n_total=len(ids), n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
-            ENGINE.send(gen_line(ids, mx, body))
+            ENGINE.send(gen_line(ids, mx, body, PICS.rows(keys, pics) if keys else None, keys))
             pp = Parts(effort != "no_think", tools)
             think, content, calls = [], [], []
             out = []
@@ -680,6 +823,8 @@ def _stop(*_):
         if ENGINE:   # gone only when the cards and 77 GB of page-locked RAM are free: whoever stopped us may start the next model at once
             ENGINE.p.terminate()
             ENGINE.p.wait(65)
+        if PICS:
+            PICS.end()
     finally:
         os._exit(0)
 
@@ -687,6 +832,7 @@ def _stop(*_):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    PICS = Pictures()
     ENGINE = Engine()
     srv = Server((A.host, A.port), H)
     srv.daemon_threads = True

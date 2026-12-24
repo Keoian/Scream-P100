@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """hy41_ref.py (24 Dec 2026): a plain NumPy Hy4.1 flash in FP32 from the official INT4 safetensors, slow and simple: what the engine is measured against.
-  hy41_ref.py WEIGHTS_DIR ENGRAM.gguf TOKENS.bin LAYERS OUT_DIR [T]
+  hy41_ref.py WEIGHTS_DIR ENGRAM.gguf TOKENS.bin LAYERS OUT_DIR [T [PICTURES.sve]]
 TOKENS.bin: int32, their count and then the tokens. Writes tokens.bin, attn_out-N.bin (FP32 [T][3072]), l_out-N.bin (FP32 [T][4][3072]) and logits.bin
 ([T][vocabulary]) into OUT_DIR; `hy41 --model WEIGHTS_DIR --engram ENGRAM.gguf --tokens OUT_DIR/tokens.bin --ref OUT_DIR` compares with them. 200 tokens take
 some minutes and little RAM (the weights are mapped). The layers' math agreed with llama.cpp's to 1e-7 on the older Hy4 flash, which has the same ones.
+PICTURES.sve: the pictures' rows, as hy41_vit_ref.py or the engine's VIS command writes them; their places are the runs of token 120120 in TOKENS.bin.
 Needs numpy and gguf (threadpoolctl if there). THREADS: how many experts at once (14)"""
 import json, os, re, struct, sys, time
 import numpy as np, contextlib
@@ -45,7 +46,7 @@ def rms(x, w=None, eps=EPS):
     return y * w if w is not None else y
 sig = lambda x: 1 / (1 + np.exp(-x)); silu = lambda x: x * sig(x)
 def rope(x, pos, base):
-    i = np.arange(32); th = pos[:, None].astype(np.float64) * base ** (-2.0 * i / 64)
+    i = np.arange(32); th = pos[np.where(i < 30, i % 3, 0)].T.astype(np.float64) * base ** (-2.0 * i / 64)   # pos [3][T]: the pairs take T, H and W in turns
     c, s = np.cos(th).astype(np.float32), np.sin(th).astype(np.float32); sh = (x.shape[0],) + (1,) * (x.ndim - 2) + (32,); c, s = c.reshape(sh), s.reshape(sh)
     o = np.empty_like(x); a, b = x[..., 0::2], x[..., 1::2]; o[..., 0::2] = a * c - b * s; o[..., 1::2] = a * s + b * c; return o
 HASH = open(os.path.dirname(os.path.abspath(__file__)) + '/../src/hy41_engram.h').read()
@@ -101,12 +102,20 @@ def ffn(x, il):
         for r, y in P.map(one, np.unique(sel)): moe[r] += y
     sh = (silu(x @ W(p + 'shared_experts.gate_proj.weight').T) * (x @ W(p + 'shared_experts.up_proj.weight').T)) @ W(p + 'shared_experts.down_proj.weight').T
     return rms(moe @ W(p + 'routed_expert_up_proj.weight').T + sh, W(p + 'combine_output_norm.weight'))
-tk = np.fromfile(TOK, np.int32); tk = tk[1:1 + tk[0]]; tk = tk[:int(sys.argv[6])] if len(sys.argv) > 6 else tk; T = len(tk); pos = np.arange(T); os.makedirs(OUT, exist_ok=True)
+tk = np.fromfile(TOK, np.int32); tk = tk[1:1 + tk[0]]; tk = tk[:int(sys.argv[6])] if len(sys.argv) > 6 and int(sys.argv[6]) else tk; T = len(tk); os.makedirs(OUT, exist_ok=True)
+pos, pic, rows, at = np.zeros((3, T), np.int64), tk == 120120, [], 0
+if len(sys.argv) > 7:
+    with open(sys.argv[7], 'rb') as f:
+        while h := f.read(20): n, nx, ny, w = struct.unpack('<5i', h)[1:]; rows.append((nx, ny, np.frombuffer(f.read(4 * n * w), np.float32).reshape(n, w)))
+s = q = 0
+while s < T:   # a picture of ny rows of nx places: T stays, H and W count its rows and columns; what follows goes on behind the longer side
+    if not pic[s]: pos[:, s] = q; s += 1; q += 1; continue
+    nx, ny, r = rows[at]; at += 1; n = nx * ny; pos[:, s:s + n] = q + np.stack([np.zeros(n, np.int64), np.arange(n) // nx, np.arange(n) % nx]); s += n; q += max(nx, ny)
 np.concatenate([[T], tk]).astype(np.int32).tofile(OUT + '/tokens.bin'); tk = tk.tolist()
-em = np.stack([W('model.embed_tokens.weight', t, t + 1)[0] for t in tk]); R = np.repeat(em[:, None], 4, 1).astype(np.float32)
+em = np.stack([W('model.embed_tokens.weight', t, t + 1)[0] for t in tk]).astype(np.float32); em[pic] = np.concatenate([r[2] for r in rows]) if rows else 0; R = np.repeat(em[:, None], 4, 1).astype(np.float32)
 for il in range(NLAY):
     t0 = time.time(); p = f'model.layers.{il}.'
-    if il in PLE: R = engram(R, il, tk)
+    if il in PLE: R = np.where(pic[:, None, None], R, engram(R, il, tk))
     x, po = hc_pre(R, p + 'hc_attn_layer.hc_pre.'); a = attn(rms(x, W(p + 'input_layernorm.weight')), il, pos); a.astype(np.float32).tofile(f'{OUT}/attn_out-{il}.bin'); R = R + po[..., None] * a[:, None]
     x, po = hc_pre(R, p + 'hc_mlp_layer.hc_pre.'); f = ffn(rms(x, W(p + 'post_attention_layernorm.weight')), il); R = (R + po[..., None] * f[:, None]).astype(np.float32)
     if SUM: R = (R * (1 + SUM * RNG.standard_normal(R.shape, np.float32))).astype(np.float32)   # SUM=1e-3: how much the model minds rounding

@@ -15,6 +15,7 @@
 #include "hy41_av.cuh"
 #include "hy41_band.cuh"
 #include "hy41_power.hpp"
+#include "q4e_serve.hpp"
 #include "st_model.hpp"
 
 #include <fcntl.h>
@@ -237,7 +238,7 @@ struct Card {
     }
 };
 struct Args {
-    std::string model, engram, tokens, ref;
+    std::string model, engram, tokens, ref, pics;
     std::string repl;   // tests: a file of runs, one after the other on one load
     int layers = NL, n = 0, win = 1, gen = 0, ctx = 8192, slots = 0, chunk = 0, tail = 0;
     bool virt = false, check = false, draft = false;
@@ -1305,7 +1306,7 @@ struct Engine {
                 MvB b;
                 for (int i = 0; i <= HC; ++i) b.add(l.ekv[i], C.er, EW, C.ekv + i * N, (HC + 1) * N);
                 mv(C, b, T);
-                k_engram_apply<<<T, 1024, 0, C.s>>>(C.R, C.ekv, l.eg); lap(C, 0);
+                k_engram_apply<<<T, 1024, 0, C.s>>>(C.R, C.ekv, l.eg, C.pos, 0); lap(C, 0);
             }
             if (!in) streams_in(C, l.hca, l.an, T, guesses || warm ? l.fn : nullptr); lap(C, 1);
             attention(C, il, T, p0);
@@ -1390,6 +1391,60 @@ struct Engine {
         std::printf("%s %d: median %.3f ms a window (middle half %.3f), %d: %.3f (%.3f); the second takes %+.2f %% (middle half %+.2f, +- %.2f)\n", ab.name.c_str(), ab.x[0], md[0], mm[0], ab.x[1], md[1], mm[1],
                     100 * (md[1] / md[0] - 1), 100 * (mm[1] / mm[0] - 1), 200 * std::sqrt(se) / md[0]);
     }
+    // ---------------------------------------------------------------- pictures (the serving side's GENI): a token id at or above IMAGE_TOK is a picture's place. Its
+    // input is the encoder's row for it, its Engram part is left out, and the positions behind it go on from the picture's longer side (rope_at)
+    std::vector<q4e::Image> imgs;
+    std::vector<int> rph;
+    int* rpd[NC] = {};
+    static int eg_id(int id) { return id >= q4e::IMAGE_TOK ? PIC_ID : id; }   // the n-grams know a picture's place as the token it is in the prompt
+    void set_images(const std::vector<q4e::Image>& v) {
+        bool same = v.size() == imgs.size();
+        for (size_t i = 0; same && i < v.size(); ++i) same = v[i].cell == imgs[i].cell && v[i].nx == imgs[i].nx && v[i].ny == imgs[i].ny;
+        imgs = v;
+        if (same) return;
+        if (!v.empty()) {
+            const int cap = a.ctx + 64;
+            rph.resize((size_t) cap * 3);
+            int s = 0, q = 0;
+            auto put = [&](int t, int h, int w) {
+                if (int* r = &rph[(size_t) std::min(s, cap - 1) * 3]; s++ < cap) r[0] = t, r[1] = h, r[2] = w;
+            };
+            for (const q4e::Image& im : v) {
+                for (; s < im.cell; ++q) put(q, q, q);
+                for (int y = 0; y < im.ny; ++y) for (int x = 0; x < im.nx; ++x) put(q | RP_PIC, q + y, q + x);
+                q += std::max(im.nx, im.ny);
+            }
+            for (; s < cap; ++q) put(q, q, q);
+        }
+        for (Card& C : K) {
+            CK(cudaSetDevice(C.dev)), CK(cudaDeviceSynchronize());
+            const int* p = nullptr;
+            if (!v.empty()) {
+                if (!rpd[C.c]) CK(cudaMalloc((void**) &rpd[C.c], rph.size() * 4));
+                CK(cudaMemcpy(rpd[C.c], rph.data(), rph.size() * 4, cudaMemcpyHostToDevice)), p = rpd[C.c];
+            }
+            CK(cudaMemcpyToSymbol(c_rp, &p, sizeof p));
+        }
+        CK(cudaSetDevice(K[0].dev));
+    }
+    const float* pic_row(int p) const {
+        for (const q4e::Image& im : imgs) if (p >= im.cell && p < im.cell + im.n) return im.rows ? im.rows + (size_t) (p - im.cell) * N : nullptr;
+        return nullptr;
+    }
+    void has_rows(const int* ids, int T, int p0) const {
+        for (int t = 0; t < T; ++t) if (ids[t] >= q4e::IMAGE_TOK && !pic_row(p0 + t)) throw std::runtime_error("hy41: a picture's place at " + std::to_string(p0 + t) + " without its row");
+    }
+    void emb_row(int id, int p, uint16_t* o) const {   // a token's input in BF16
+        if (id < q4e::IMAGE_TOK) { std::memcpy(o, (const uint16_t*) emb + (size_t) id * N, N * 2); return; }
+        const float* r = pic_row(p);
+        for (int i = 0; i < N; ++i) {
+            uint32_t u;
+            std::memcpy(&u, r + i, 4), o[i] = (uint16_t) ((u + 0x7fff + (u >> 16 & 1)) >> 16);
+        }
+    }
+    // the reading path's buffers on card c, between two chunks: room for a picture's encoder
+    uint8_t* lent_mem(Card& C) { return C.pool + ((size_t) C.ns + NTRANS - chunk_size(C, lent)) * HALF_EXP; }
+    size_t lent_bytes(Card& C) { return chunk_size(C, lent) * HALF_EXP; }
     // tokens ids[0 .. T) at positions p0 ..; before: the two tokens before them (-1: none). next: the best token after each
     void window(const int* ids, int T, int p0, const int* before, int* next) {
         const Working busy(*this);
@@ -1399,9 +1454,11 @@ struct Engine {
         if (ab.v) *ab.v = ab.x[abk];
         const double ab0 = now_s();
         hist.assign(before, before + 2), hist.insert(hist.end(), ids, ids + T);
+        for (int& x : hist) x = eg_id(x);
+        has_rows(ids, T, p0);
+        uint16_t e[N];
         for (int t = 0; t < T; ++t) {
-            hpos[t] = p0 + t;
-            const uint16_t* e = (const uint16_t*) emb + (size_t) ids[t] * N;
+            hpos[t] = p0 + t, emb_row(ids[t], p0 + t, e);
             for (int i = 0; i < N; ++i) hemb[(size_t) t * N + i] = bf(e[i]);
         }
         er_at = 0;
@@ -1478,6 +1535,7 @@ static bool options(Args& a, const std::vector<std::string>& argv) {
         else if (k == "--engram") a.engram = v();
         else if (k == "--tokens") a.tokens = v();
         else if (k == "--ref") a.ref = v();
+        else if (k == "--pictures") a.pics = v();
         else if (k == "--layers") a.layers = std::stoi(v());
         else if (k == "--n") a.n = std::stoi(v());
         else if (k == "--win") a.win = std::min(TW, std::max(1, std::stoi(v())));
@@ -1494,9 +1552,30 @@ static bool options(Args& a, const std::vector<std::string>& argv) {
     }
     return true;
 }
+// --pictures: the records GENI reads; their places are the runs of PIC_ID in the tokens
+static std::vector<q4e::Image> pictures(const std::string& f, std::vector<int>& t, std::vector<float>& rows) {
+    std::vector<q4e::Image> v;
+    std::vector<size_t> at;
+    FILE* x = std::fopen(f.c_str(), "rb");
+    if (!x) throw std::runtime_error("no pictures in " + f);
+    size_t i = 0;
+    for (int h[5]; std::fread(h, 4, 5, x) == 5;) {
+        while (i < t.size() && t[i] != PIC_ID) ++i;
+        at.push_back(rows.size()), rows.resize(rows.size() + (size_t) h[1] * N);
+        if (h[4] != N || h[1] != h[2] * h[3] || i + (size_t) h[1] > t.size() || std::fread(&rows[at.back()], 4, (size_t) h[1] * N, x) != (size_t) h[1] * N) throw std::runtime_error("the pictures do not fit the tokens");
+        q4e::Image im;
+        im.cell = (int) i, im.n = h[1], im.nx = h[2], im.ny = h[3], v.push_back(im);
+        for (int j = 0; j < h[1]; ++j, ++i) t[i] = q4e::IMAGE_TOK | (int) i;
+    }
+    std::fclose(x);
+    for (size_t k = 0; k < v.size(); ++k) v[k].rows = &rows[at[k]];
+    return v;
+}
 static void one(Engine& E, const Args& a) {   // a run of the tests: tokens read in chunks or windows, then written ones
         std::vector<int> t = tokens(a.tokens);
         if (a.n && (int) t.size() > a.n) t.resize(a.n);
+        std::vector<float> pic_rows;
+        E.set_images(a.pics.empty() ? std::vector<q4e::Image>{} : pictures(a.pics, t, pic_rows));
         const int n = (int) t.size();
         E.out_a.resize(NL), E.out_l.resize(NL);
         std::vector<int> nx(n + TW), all = {-1, -1};
@@ -1656,7 +1735,8 @@ int main(int argc, char** argv) {
         arm(E);
         E.load(), E.ab_setup();
         if (a.repl.empty()) one(E, a);
-        else {   // a line: the options of one run (as on the command line), "set NAME VALUE" or "ab NAME A B"
+        else {   // a line: the options of one run (as on the command line), "set NAME VALUE", "ab NAME A B" or "VIS PIXELS OUT"
+            Eyes eyes{E};
             std::ifstream f(a.repl);
             for (std::string line; std::getline(f, line);) {
                 std::istringstream q(line);
@@ -1665,6 +1745,7 @@ int main(int argc, char** argv) {
                 if (w.empty() || w[0][0] == '#') continue;
                 std::printf("> %s\n", line.c_str());
                 if (w[0] == "set" && w.size() == 3) { if (int* p = E.lever(w[1])) *p = std::stoi(w[2]); else setenv(w[1].c_str(), w[2].c_str(), 1); continue; }
+                if (w[0] == "VIS" && w.size() == 3) { std::printf("%s\n", eyes.command("VIS " + w[1] + "\t" + w[2]).c_str()), std::fflush(stdout); continue; }
                 if (w[0] == "ab" && w.size() == 4) { setenv("HY41_AB", (w[1] + ":" + w[2] + ":" + w[3]).c_str(), 1); continue; }
                 Args b = a;
                 b.n = b.gen = b.chunk = 0, b.win = 1, b.ref.clear();

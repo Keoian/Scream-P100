@@ -3,6 +3,7 @@
 #pragma once
 #include <cstdint>
 constexpr int EG_PAD = 120002;
+constexpr int PIC_ID = 120120;   // a picture's place in a prompt
 static const uint64_t EG_MUL[12] = {
     81853575799317ull, 39690085502883ull, 24229915018165ull,
     19457948045719ull, 44729556510419ull, 84779352922315ull,

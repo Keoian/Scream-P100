@@ -7,6 +7,8 @@
 #include "q4e_serve.hpp"
 #include "hy41_top.cuh"
 #include "hy41_park.cuh"
+#include "hy41_vit.cuh"
+#include <fstream>
 
 namespace hy41 {
 // Which drafts are worth a wider window (engine-m5n's and engine-ds4's policy with a drafter that gives a whole block at once): a window of k
@@ -102,6 +104,57 @@ private:
     }
 };
 
+struct Eyes {   // the picture encoder on the cards
+    Engine& E;
+    std::unique_ptr<vit::Vit> vis;
+    // VIS PIXELS<tab>OUT (paths): PIXELS is int32 'SVP1', gx, gy patches, 16; then gy * 16 rows of gx * 16 pixels, 3 normalized floats each. The rows go
+    // to OUT as the record GENI reads (nx = gx / 2 + 1: each row of the grid ends in a newline). The answer: VIS <rows> <ms>, or ERR <why> with nothing changed
+    std::string command(const std::string& line) {
+        if (line.compare(0, 4, "VIS ") != 0) return "";
+        const double t0 = now_s();
+        std::vector<float> pix, rows;
+        std::string out;
+        int gx = 0, gy = 0, nx = 0, ny = 0;
+        try {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos) throw std::runtime_error("expected PIXELS<tab>OUT");
+            if (!E.chunk_max || E.a.virt) throw std::runtime_error("pictures need both cards and the reading path");
+            out = line.substr(tab + 1);
+            std::ifstream f(line.substr(4, tab - 4), std::ios::binary);
+            int32_t h[4] = {};
+            if (!f.read((char*) h, 16) || h[0] != 0x31505653 || h[3] != vit::PS) throw std::runtime_error("cannot read the pixels");
+            gx = h[1], gy = h[2];
+            if (const char* why = vit::Vit::bad_grid(gx, gy)) throw std::runtime_error(why);
+            pix.resize((size_t) gx * gy * vit::PIX);
+            if (!f.read((char*) pix.data(), (std::streamsize) (pix.size() * 4))) throw std::runtime_error("short pixels");
+            nx = gx / vit::MG + 1, ny = gy / vit::MG, rows.resize((size_t) nx * ny * vit::OUT);
+            if (!vis) vis.reset(new vit::Vit(E.M));
+            if (!vis->ram && E.meminfo("MemAvailable:") < vis->ram_n / 1e9 + 2) throw std::runtime_error("too little free RAM for the encoder's weights");
+            vis->load();
+        } catch (const std::exception& ex) { return std::string("ERR VIS: ") + ex.what(); }
+        const Engine::Working busy(E);
+        E.lend(E.chunk_max);   // expert slots for the work
+        const size_t need = vis->room((ny + 1) / 2 * vit::MG * gx, gx * gy);
+        std::string bad;
+        if (need > std::min(E.lent_bytes(E.K[0]), E.lent_bytes(E.K[1]))) bad = "the picture is too large for the lent VRAM";
+        const int dev[2] = {E.K[0].dev, E.K[1].dev};
+        if (bad.empty()) E.crew([&](int c) {
+            if (c > 1) return;
+            Card& C = E.K[c];
+            vis->setup(c, C.s, C.cp);
+            vis->run(c, dev, pix.data(), gx, gy, rows.data(), E.lent_mem(C), [&] { E.bar.wait(); });
+        });
+        E.give_back(true);
+        if (!bad.empty()) return "ERR VIS: " + bad;
+        const int32_t h[5] = {0x31455653, nx * ny, nx, ny, vit::OUT};
+        std::ofstream f(out, std::ios::binary);
+        f.write((const char*) h, sizeof h), f.write((const char*) rows.data(), (std::streamsize) (rows.size() * 4)), f.close();
+        if (!f) return "ERR VIS: cannot write the rows";
+        char b[64];
+        std::snprintf(b, sizeof b, "VIS %d %.0f", nx * ny, 1000 * (now_s() - t0));
+        return b;
+    }
+};
 struct Serve : q4e::ServeEngine {
     static constexpr int SELF = RING - SWA - 2 * TW;   // positions back that a ring still has all rows for
     Engine& E;
@@ -275,6 +328,12 @@ struct Serve : q4e::ServeEngine {
         }
         return kept;
     }
+    // ---- pictures (hy41_vit.cuh)
+    int image_pad() const override { return PIC_ID; }
+    int image_width() const override { return N; }
+    void set_images(const std::vector<q4e::Image>& images) override { E.set_images(images); }
+    Eyes eyes{E};
+    std::string own_command(const std::string& line) override { return eyes.command(line); }
     int vocab() const override { return NV; }
     int max_context() const override { return E.a.ctx; }
     std::vector<int> eos;

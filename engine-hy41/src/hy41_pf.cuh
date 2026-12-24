@@ -348,7 +348,7 @@ __global__ void __launch_bounds__(256) k_qrow(const float* __restrict__ qa, cons
     {
         const float2 a = __ldg((const float2*) (q + at * HD + NOPE) + l);
         v[16] = a.x, v[17] = a.y;
-        rope_pair(v[16], v[17], (float) (p0 + t), l, base);
+        rope_pair(v[16], v[17], rope_at(p0 + t, l), l, base);
     }
 #pragma unroll
     for (int k = 0; k < KROW / 32; ++k) mx = fmaxf(mx, fabsf(v[k]));
@@ -570,7 +570,7 @@ __global__ void __launch_bounds__(256) k_prep_pf(float* qr, const float* qw, con
         for (int i = th; i < KVL; i += 256) o[i] = __float2half(r[i] * k * kw[i]);
         if (th < ROT / 2) {
             float a = r[KVL + 2 * th], b = r[KVL + 2 * th + 1];
-            rope_pair(a, b, (float) (p0 + t), th, base);
+            rope_pair(a, b, rope_at(p0 + t, th), th, base);
             o[KVL + 2 * th] = __float2half(a), o[KVL + 2 * th + 1] = __float2half(b);
         }
     }
@@ -605,7 +605,7 @@ __global__ void __launch_bounds__(128) k_ix_pool(const float* ivg, const float* 
     a /= s;
     v[i] = a * rsqrtf(block_sum(a * a, red) / IXD + EPS) * W.nrm[i];
     __syncthreads();
-    if (i < ROT / 2) rope_pair(v[IXD - ROT + 2 * i], v[IXD - ROT + 2 * i + 1], (float) (g * KPOOL), i, base);
+    if (i < ROT / 2) rope_pair(v[IXD - ROT + 2 * i], v[IXD - ROT + 2 * i + 1], rope_at(g * KPOOL, i), i, base);
     __syncthreads();
     pooled[(size_t) g * IXD + i] = __float2half(v[i]);
 }
@@ -614,7 +614,7 @@ __global__ void __launch_bounds__(512) k_ix_rope(float* iq, int p0, float base) 
     const int t = blockIdx.x, h = threadIdx.x >> 5, l = threadIdx.x & 31;
     float2* o = (float2*) (iq + ((size_t) t * IXH + h) * IXD + IXD - ROT) + l;
     float2 v = *o;
-    rope_pair(v.x, v.y, (float) (p0 + t), l, base);
+    rope_pair(v.x, v.y, rope_at(p0 + t, l), l, base);
     *o = v;
 }
 // scores of the groups before each token's own, in FP16 pairs: acc[t][g] = sum_h w_h relu(q_h . pooled_g) / sqrt(2048). A block: a token's 16 heads

@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(256) k_band_q(const float* __restrict__ q, int
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         v[i] = __ldg((const float2*) r + 32 * i + l);
-        if (i == 3) rope_pair(v[i].x, v[i].y, (float) (p0 + t), l, base);
+        if (i == 3) rope_pair(v[i].x, v[i].y, rope_at(p0 + t, l), l, base);
         mx = fmaxf(mx, fmaxf(fabsf(v[i].x), fabsf(v[i].y)));
     }
 #pragma unroll

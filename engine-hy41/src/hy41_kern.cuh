@@ -243,6 +243,15 @@ __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, c
 }
 
 // ------------------------------------------------------------------ attention (MLA over the latent rows, heads split between the cards)
+// Where a token turns to. Text: its place in the conversation. With pictures (hy41_vit.cuh) a table gives every place three positions, T, H and W, and the pairs
+// take them in turns (the model's interleaved M-RoPE, sections 12 / 10 / 10); bit 30 of T: a picture's place, which gets no Engram part
+__constant__ const int* c_rp = nullptr;
+constexpr int RP_PIC = 1 << 30;
+__device__ __forceinline__ float rope_at(int p, int i) {
+    const int* r = c_rp;
+    return (float) (r ? r[3 * (size_t) p + (i < 30 ? i % 3 : 0)] & ~RP_PIC : p);
+}
+__device__ __forceinline__ bool pic_at(int p) { return c_rp && (c_rp[3 * (size_t) p] & RP_PIC); }
 __device__ __forceinline__ void rope_pair(float& a, float& b, float pos, int i, float base) {   // pairs (2i, 2i + 1) of 64
     float s, c;
     sincosf(pos * powf(base, -2.0f * i / ROT), &s, &c);
@@ -269,7 +278,7 @@ __global__ void __launch_bounds__(256) k_mla_prep(float* qr, const float* qw, co
         for (int i = th; i < KVL; i += 256) o[i] = __float2half(r[i] * k * kw[i]);
         if (th < ROT / 2) {
             float a = r[KVL + 2 * th], b = r[KVL + 2 * th + 1];
-            rope_pair(a, b, (float) pos[t], th, base);
+            rope_pair(a, b, rope_at(pos[t], th), th, base);
             o[KVL + 2 * th] = __float2half(a), o[KVL + 2 * th + 1] = __float2half(b);
         }
     } else {
@@ -308,7 +317,7 @@ __global__ void __launch_bounds__(256) k_mla_part(const float* qa, const float* 
     }
     {
         float2 v = *(const float2*) &qs[((size_t) t * H + h) * HD + NOPE + 2 * l];
-        rope_pair(v.x, v.y, (float) p, l, base);
+        rope_pair(v.x, v.y, rope_at(p, l), l, base);
         q[KVL / 64] = make_float2(v.x * scale, v.y * scale);
     }
     float m = -INFINITY, s = 0;
@@ -418,7 +427,7 @@ __global__ void __launch_bounds__(128) k_idx_put(const float* ik, IxW W, const i
         y /= s;
         v[i] = y * rsqrtf(block_sum(y * y, red) / IXD + EPS) * W.nrm[i];
         __syncthreads();
-        if (i < ROT / 2) rope_pair(v[IXD - ROT + 2 * i], v[IXD - ROT + 2 * i + 1], (float) (g * KPOOL), i, base);
+        if (i < ROT / 2) rope_pair(v[IXD - ROT + 2 * i], v[IXD - ROT + 2 * i + 1], rope_at(g * KPOOL, i), i, base);
         __syncthreads();
         pooled[(size_t) g * IXD + i] = __float2half(v[i]);
         __syncthreads();
@@ -432,7 +441,7 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
     for (int i = threadIdx.x; i < IXH * IXD; i += 256) q[i / IXD][i % IXD] = iq[(size_t) t * IXH * IXD + i];
     __syncthreads();
     for (int i = threadIdx.x; i < IXH * ROT / 2; i += 256)
-        rope_pair(q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2))], q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2)) + 1], (float) pos[t], i % (ROT / 2), base);
+        rope_pair(q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2))], q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2)) + 1], rope_at(pos[t], i % (ROT / 2)), i % (ROT / 2), base);
     __syncthreads();
     if (g >= pos[t] / KPOOL) return;
     float k[4], s = 0;
@@ -773,9 +782,10 @@ __global__ void k_engram_rows(const float* rows, const volatile unsigned* flag, 
 }
 // kv [T][5][N] (keys for the 4 streams, then the value): a gate a stream from <rms(R_c), rms(key_c) g_c>, R_c += rms(value) gamma (gate_c + s_c)
 struct EgW { const float *bias, *gate, *gamma, *scale; };
-__global__ void __launch_bounds__(1024) k_engram_apply(float* R, const float* kv, EgW W) {
+__global__ void __launch_bounds__(1024) k_engram_apply(float* R, const float* kv, EgW W, const int* pos, int p0) {   // the tokens' places: pos[t], or p0 + t
     __shared__ float red[32];
     const int t = blockIdx.x, th = threadIdx.x;
+    if (pic_at(pos ? pos[t] : p0 + t)) return;
     const float* k = kv + (size_t) t * (HC + 1) * N;
     float* r = R + (size_t) t * DR;
     float v[3], sv = 0, gate[HC];

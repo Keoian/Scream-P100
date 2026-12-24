@@ -2,7 +2,9 @@
 
 This is the story of `strata-split-2`, our P100 port of Strata's split engine. The engines we wrote from scratch have their
 own: `q4e` for Qwen4-35B-A3B and several conversations at once in [Q4E.md](Q4E.md), `ink2` for Inkling 2 Mini in
-[INKLING2.md](INKLING2.md).
+[INKLING2.md](INKLING2.md), `mg` for Muse Glimmer 1.5 in [engine-mg](../engine-mg/README.md), `m5n` for Mistral 5 Nano in
+[engine-m5n](../engine-m5n/README.md), `ds4` for DeepSeek V4 Flash and V4.1 Flash in [engine-ds4](../engine-ds4/README.md) and `hy41` for
+Hy4.1 flash in [engine-hy41](../engine-hy41/README.md).
 
 Strata's all-cards split engine (from sFNX) is written for Ampere and newer NVIDIA cards and for AMD RDNA. It does not
 build for sm_60: the Tesla P100 has no `dp4a`, no `__nanosleep`, no tensor cores, and its FP16 is fast only through
@@ -104,6 +106,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **24 Dec 2026 (late night):** 🖼️ **Hy4.1 flash sees pictures** (`src/hy41_vit.cuh`, `ref/hy41_vit_ref.py`). The model's own encoder runs on both cards in FP32, its weights in RAM (0.93 GB, from the first picture on)
+  and the work in lent expert slots: 66 rows in 0.10 s, 1,428 rows (1600×900) in **1.2 s**, 4,160 rows (2048×2048, the largest) in 7.6 s. The rows are within 2e-6 of a NumPy version. Through the server a
+  dense 1600×900 picture was described rightly with its headline and most of its numbers, two pictures were compared, and the second question about one took 4.6 s with 1,599 of 1,627 tokens reused.
+  A broken picture or a plain URL gets a clear error. Text is read and written at the speeds of the build before.
+- **23 Dec 2026:** 🐋 **DeepSeek V4 Flash and V4.1 Flash on `ds4`, an engine of its own** (test builds, on another machine: two P100 at 175 W, an i9-10900X, 147 GB of RAM). V4 Flash, 284B in 97 GB: 50 tok/s writing with
+  the model's draft head, 974 reading 16,384 tokens, the CPU computing a third of a long prompt's experts. V4.1 Flash, 552B in 121 GB with a 111 GB table on the SSD: 42 and 1,278
+  ([guide](../engine-ds4/README.md)).
 - **23 Dec 2026 (evening):** 🖼️ **Muse Glimmer 1.5 reads pictures** (Neon-Pumpkin, #85). `mg_vis` runs llama.cpp's mtmd with the model's
   mmproj, and the engine reads the rows like text (`GENI`, as `m5n` does).
   - **Our check** (two P100 at 125 W, the drafter on, the encoder on 14 CPU threads): 672×448 is 384 rows in 36.9 s, 1600×900 is 1,008 rows

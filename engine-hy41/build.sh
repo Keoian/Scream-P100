@@ -47,4 +47,5 @@ K
   grep "^sassfix.*HFMA2" "$W/log" | awk '{a += $(NF-2); b += $NF; n++} END {if (n) print "sassfix: " n " kernels, bank conflicts " a " -> " b}'
 fi
 if [ -n "$O" ]; then wait $P1 && wait $P2 && wait $P3 || exit 1; fi
+[ -n "$O" ] && O="$O -lcublas"
 nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/main.o" $O -lpthread && mv "$OUT.new" "$OUT" && echo "build: $OUT"

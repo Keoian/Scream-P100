@@ -4,12 +4,15 @@ Our own CUDA engine for Tencent's **Hy4.1 flash** on two 16 GB P100s: 220B param
 [Engram](#how-it-works) table. It runs the **official INT4 weights as they are**, not a further quantization. The experts (71 GiB) wait in RAM, a quarter
 of them in VRAM, and the processors compute what is missing. Contexts of up to 512k.
 
-Written from scratch with what engine-m5n (Mistral 5 Nano) and engine-ds4 (DeepSeek V4) taught us. It replaces our November test build for the older Hy4 flash.
+Thinking, tool calls and pictures.
+
+Written from scratch with what engine-m5n (Mistral 5 Nano) and engine-ds4 (DeepSeek V4) taught us. New on GitHub since 24 December 2026; it replaces our November test build
+for the older Hy4 flash.
 
 > ⚠️ **Test build, measured on one machine only.** Nobody else has run it yet. Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
-![Hy4.1 flash on two Tesla P100: 779 tok/s reading, 47 tok/s writing](../docs/hy41-1224.jpg)
+![New on GitHub: Hy4.1 flash 220B on two Tesla P100: 47 tok/s writing code, 779 reading 16k tokens, 512k of context, a 1600 x 900 picture in 1.2 s](../docs/hy41-1225.jpg)
 
 ## Speed (24 Dec 2026)
 Two P100 16 GB at **125 W** a card (PCIe 3.0 x16, card to card), two Xeon Bronze 3106 (8 slow cores each, 1.7 GHz, AVX-512 without VNNI), 99 GB of RAM in
@@ -43,14 +46,14 @@ costs it 3.2 s in 16,384 tokens on our SSD (32,000 random reads a second). An NV
 
 ¹ One test at `-c 512k` with `HY41_READ_POWER=150`, with the build before the last reading speed-up.
 
-**Right?** Logits against a plain [NumPy implementation](ref/hy41_ref.py) of the model, in FP32 from the same official files (200 tokens, 188 to 191 of them with the same
-best token; where not, the two best were close; the Engram table on both sides was still the older Hy4's):
+**Right?** Logits against a plain [NumPy implementation](ref/hy41_ref.py) of the model, in FP32 from the same official files (200 tokens, 188 to 192 of them with the same
+best token; where not, the two best were close):
 
 | | mean KL |
 |---|---:|
-| windows of one token | 0.0103 |
-| windows of four | 0.0082 |
-| one chunk, the reading path | 0.0119 |
+| windows of one token | 0.0085 |
+| windows of four | 0.0079 |
+| one chunk, the reading path | 0.0116 |
 
 These move a little from run to run (0.008 to 0.014 in ours): an expert on a card computes in FP16, the same one on a processor in 8 bits, and which ones are where
 depends on what was read before.
@@ -63,7 +66,7 @@ smaller than their row's largest are rounded, where the BF16 and FP8 matrices ar
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100/engine-hy41
 bash build.sh                              # the engine: ./hy41 (nvcc on the PATH, g++-13)
-pip install jinja2 tokenizers huggingface_hub
+pip install jinja2 tokenizers huggingface_hub numpy pillow   # (numpy and pillow: for pictures)
 
 # the official INT4 weights without the four files of the Engram table (89 GB instead of 215 GB)
 hf download tencent/Hy4.1-flash-INT4 --local-dir /data/hy41 \
@@ -76,15 +79,16 @@ hf download Xylolabs/Hy4.1-flash-GGUF Hy4.1-flash-Q4_K_M-00002-of-00002.gguf --l
 # an OpenAI-compatible server on 127.0.0.1:8080, ready after about 165 s
 serve/run_server.sh --port 8080 -c 64k --model /data/hy41
 ```
-The server speaks the model's own template: thinking (`reasoning_effort`: `none` turns it off), tool calls, streaming, the usual sampling fields. It has no
-password: `--host` opens it to a network, so do that only on one you trust.
+The server speaks the model's own template: thinking (`reasoning_effort`: `none` turns it off), tool calls, pictures (`image_url` parts with `data:` URLs), streaming, the
+usual sampling fields. It has no password: `--host` opens it to a network, so do that only on one you trust.
 
 ## What it needs
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
-- **96 GB of RAM.** 77 GB of it is page-locked for the experts. What is spare after that holds a part of the Engram table (below).
+- **96 GB of RAM.** 77 GB of it is page-locked for the experts. What is spare after that holds a part of the Engram table (below). The first picture
+  takes 0.93 GB more, for the encoder.
 - **A CPU with AVX-512** (F, BW, DQ, VL; no VNNI needed). The engine does not start without it. One processor or two: with two, each card's half of the experts
   (38 GB) belongs in the memory of that card's own processor. The engine clears its own files out of the page cache for it, and says when other ones are in the way.
-- Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), Python 3 with `jinja2` and `tokenizers`, 125 GB of disk. An SSD: a new text reads
+- Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), Python 3 with `jinja2` and `tokenizers` (`numpy` and `pillow` for pictures), 125 GB of disk. An SSD: a new text reads
   64 short rows a token from the Engram table.
 
 ### A longer context
@@ -136,6 +140,11 @@ The engine never touches a power limit unless `HY41_READ_POWER` is set.
   searched on the cards; only their rows grow with it, 14.6 KB a token on each card.
 - **Engram.** At four layers 64 short rows a token, picked by hashes of the last two and three tokens, are mixed in from a table of 660 million. It stays on the SSD. After loading, the
   engine reads as much of it into spare RAM as fits (19 of 33 GiB here, 45 s in the background), and a prompt's rows are fetched a chunk ahead.
+- **Pictures** go through the model's own encoder (27 blocks, FP32) on both cards: each takes half of a picture's rows, the weights wait in page-locked RAM from the first picture on
+  and cross PCIe a block at a time, and the buffers are lent expert slots. A 1600 x 900 picture is 1,428 tokens and takes 1.2 s, the largest (2,048 x 2,048, 4,160 tokens) 7.6 s;
+  the server's `--image-max-tokens` makes them smaller. The last 24 pictures are kept, so a later turn encodes nothing again. The encoder's rows are within 2e-6 of a plain
+  [NumPy version](ref/hy41_vit_ref.py). A prompt of 109 tokens, 66 of them a picture, is at a mean KL of 0.03 to 0.05 from the NumPy model where it is text and 0.11 to 0.15 in the picture:
+  as far as the engine's own three ways to read it (one token, four, one chunk) are from each other.
 - **Prompts in chunks** of 16,384 tokens, layer by layer, on both cards, in slices of 1,024 on two streams a card. All products run in FP16 pairs, the one fast 16-bit
   path a P100 has: BF16 and FP8 weights are turned into FP16 with a power of two a row. The buffers (2.3 GB) are lent expert slots and go back after the read.
 - **Copies while reading.** While a layer's attention runs, its missing experts are already on their way over PCIe, the most used first. In a chunk of up to 2,048
@@ -178,12 +187,12 @@ The engine never touches a power limit unless `HY41_READ_POWER` is set.
 arithmetic.
 
 ## Not there yet
-- No pictures: the weights hold a vision encoder, the engine does not use it.
+- Pictures, but no video.
 - 1M of context: the rows would have to be split between the cards.
 - One reply at a time.
 
 ## Tests
 - `ref/hy41_ref.py` is the model in plain NumPy, FP32, from the official files. `hy41 --model ... --engram ... --tokens T.bin --ref DIR` compares every layer and the
-  logits with what it wrote (`--win 4`: in windows of four; `--chunk 16384`: as one chunk).
+  logits with what it wrote (`--win 4`: in windows of four; `--chunk 16384`: as one chunk). `ref/hy41_vit_ref.py` is the picture encoder; `--pictures ROWS.sve` gives a prompt its rows.
 - `serve/test_parts.py WEIGHTS_DIR`: templates, thinking and tool calls, without the cards.
 - `bench/`: the parts one by one (`MAIN=bench/mb_pf.cu bash build.sh mb_pf` builds one), among them the kernels against sums in FP64 and the processors' loop.

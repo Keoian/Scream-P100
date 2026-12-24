@@ -245,7 +245,7 @@ void st_front(Card& C, int il, int i) {
             for (int t = 0; t < n; t += most) {
                 const int k = std::min(most, n - t);
                 for (int j = 0; j <= HC; ++j) gm(C, l.ekv[j], erh + (size_t) t * EW, ers + t, EW, k, ekv + j * N, (HC + 1) * N);
-                k_engram_apply<<<k, 1024, 0, C.s>>>(P.R + (size_t) (o.r + t) * DR, ekv, l.eg);
+                k_engram_apply<<<k, 1024, 0, C.s>>>(P.R + (size_t) (o.r + t) * DR, ekv, l.eg, nullptr, cp0 + o.a + t);
             }
         }
         tk("front engram");
@@ -870,6 +870,7 @@ void forget_rows() {
 }
 // tokens ids[0 .. T) at positions p0 ..; ids[-1], ids[-2]: the ones before. Returns the best token behind the last one
 int chunk(const int* ids, int T, int p0, const int* after = nullptr, int nafter = 0) {   // after: the tokens behind these, as far as they are known
+    has_rows(ids, T, p0);
     const Working busy(*this);
     const double t0 = now_s();
     kv_need(std::min(a.ctx, p0 + T + DK));
@@ -881,11 +882,12 @@ int chunk(const int* ids, int T, int p0, const int* after = nullptr, int nafter 
     }
     chist.assign(ids - 2, ids + T);
     if (rows_ahead && nafter > 0) chist.insert(chist.end(), after, after + std::min(nafter, chunk_max));
+    for (int& x : chist) x = eg_id(x);
     cr_at = cn_at = 0, cr_stop = false;
     for (auto& x : cr_left) x = T;
     std::vector<std::thread> rd;
     if (lim > 1) for (int i = 0; i < env_i("HY41_CHUNK_READERS", 32); ++i) rd.emplace_back([this] { setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 10); cr_part(); });   // (behind the threads that feed the cards)
-    par_for(T, 4, [&](int t) { std::memcpy(hembp + (size_t) t * N, (const uint16_t*) emb + (size_t) ids[t] * N, N * 2); });
+    par_for(T, 4, [&](int t) { emb_row(ids[t], p0 + t, hembp + (size_t) t * N); });
     crew([&](int i) { if (i < 2) chunk_run(K[i]); });
     cr_stop = true;
     for (auto& x : rd) x.join();
