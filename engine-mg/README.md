@@ -344,5 +344,5 @@ Other switches:
 - `k_gemm` and the Q4_K f16 decoder come from engine-q4e (`q4e_pf.cuh`), as does the serving protocol (`q4e_serve.*`).
 - The drafter is Meta's DFlash 2; its math follows llama.cpp's `dflash.cpp` and `dflash2.cpp`, and its attention and top-16 come from our
   engine-inkling2.
-- The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from the Hy4 / q4e engines.
+- The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from engine-q4e.
 - Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd.

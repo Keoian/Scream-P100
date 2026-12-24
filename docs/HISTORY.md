@@ -113,6 +113,12 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
     overflows in FP16 on Pascal, and llama.cpp's BF16 accumulation alone does not cure it there (median cosine 0.90 against the CPU's rows,
     0.999 with cuBLAS in F32).
   - It needs llama.cpp `b4db4ebf8` or newer.
+- **24 Dec 2026 (night):** 🐧 **Hy4.1 flash on `hy41`, an engine of its own, written in a day** (test build, one machine). Tencent's official INT4 as it is: 42 layers of
+  512 experts, half of every expert on each card, 27 % of the halves in VRAM, the others computed by the two processors (8-bit inputs, AVX-512) or copied over PCIe. At 125 W its server read a
+  document of 31,895 tokens at 518 tok/s and wrote code at 34 at noon, 709 and 47 at night. A prompt of 16,384 tokens reads at **779** (689 the first time: the Engram rows come from the SSD), code is written at **47** (maths 58, prose 41, without drafts 35, 39 and 38). The largest steps: chunks of 16,384 tokens (+13 %), two streams a card
+  (+5.5 %), tiles of 8 x 8 sums (+6 % in two steps), keys and values per head in the window layers (reading +5 %), BF16 matrices in 12 bits with their own kernels (a token -8 %), FP16 pairs in draft windows (-10 %).
+  `HY41_READ_POWER=150` (opt-in) reads at 848. 512k of context: 24 of 24 codes found in 480,473 tokens, prose after them at 29 tok/s. Against a NumPy reference the mean KL is 0.008 to 0.014
+  ([guide](../engine-hy41/README.md)). It replaces the Hy4 flash test build of 21 Nov.
 - **24 Dec 2026 (morning):** 🌀 **Mistral 5 Nano: conversations that wait in RAM, and pictures on the cards.** At 125 W.
     - **Conversations** (`M5N_PARK_MIB`, `src/m5n_park.cuh`): a prompt of another conversation no longer throws the present one away. Its K/V rows, indexer keys and snapshots go to RAM (10 KB a token, 8 GB by
       default) and come back with its next turn: 10k tokens in 0.05 s, 26k in 0.1, 224k in 0.6 s, which were reads of 7, 17 and 165 s. Three conversations in turns, a branch and short questions in between: all 11 replies the
@@ -743,14 +749,9 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
   and 987 (lossy). It pins 19.6 GiB of RAM, at most 22.5 GiB with the engine's own memory. There is no Q4 file of the
   Coder on Hugging Face; the mask over Unsloth's file picks the same experts ([details](GUIDE.md#32-gb-of-ram)).
   Nothing to rebuild if your `build-32g/` is from 19 Nov's evening release or later.
-- **21 Nov 2026 (morning):** the Hy4 flash test build reads faster: 337 tok/s instead of 294 on a 14,302-token prompt, and
-  **442 tok/s** with f16 sums (`HY4_PF_F16=7`, off by default; on our test sets within one question of the first build). The sparse
-  attention in one pass straight from the cache, expert kernels that skip empty token columns (the same bits), and f16 sums
-  for the dense matrices, the experts and the window attention ([branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md)).
-- **21 Nov 2026:** ⚠️ a **test build for Tencent Hy4 flash** on branch [`hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md):
-  an engine of its own for Hy4's Engram tables, sparse attention and latent experts, on the same two P100. Xylolabs's
-  IQ3_XXS, 64k context, 96 GB of RAM: 27.0 tok/s fresh writing, 28-35 edits, 294 tok/s reading. Measured on
-  our machine only.
+- **21 Nov 2026:** ⚠️ a test build for Tencent's Hy4 flash, on a branch of its own: Xylolabs's IQ3_XXS, 64k context, 27.0 tok/s fresh
+  writing, 28-35 edits, 294 tok/s reading, later that day 337, or 442 with f16 sums. Replaced on 24 Dec 2026 by `engine-hy41/` for Hy4.1 flash; the
+  branch is gone.
 - **20 Nov 2026:** ⚠️ a **test build for two Tesla M40 24 GB** (Maxwell) on branch [`m40-2x`](https://github.com/Megla123/Scream-P100/blob/m40-2x/docs/M40.md):
   the engine we ran on our second server until we sold it. ISTA-DASLab's IQ3_XXS, 256k context, 32 GB of RAM: 45.7 tok/s
   fresh writing, 62.9 / 66.7 edits, 420 tok/s reading 38.9k tokens. Measured on that one machine only.
