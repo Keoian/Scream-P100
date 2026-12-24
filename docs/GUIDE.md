@@ -5,7 +5,11 @@
 This guide is about `strata-split-2`. The engines we wrote from scratch have guides of their own: **q4e**, Qwen4-35B-A3B's
 default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md);
 `mg` for Muse Glimmer 1.5, [engine-mg/README.md](../engine-mg/README.md); `m5n` for Mistral 5 Nano,
-[engine-m5n/README.md](../engine-m5n/README.md).
+[engine-m5n/README.md](../engine-m5n/README.md); `ds4` for DeepSeek V4 Flash and V4.1 Flash, a test build,
+[engine-ds4/README.md](../engine-ds4/README.md); and, new since 24 Dec 2026, `hy41` for Tencent's Hy4.1 flash, a test build,
+[engine-hy41/README.md](../engine-hy41/README.md).
+
+![Flash-Next 125B on two Tesla P100, on strata-split-2: 67 tok/s writing with IQ3_S, 111 to 116 on code edits, 1,012 reading a 39k prompt; UD-Q4_K_XL at 56 and 958, Edge0-145B at 55 and 691](flashnext-1225.jpg)
 
 ## Qwen3.8-Flash-Next on two Tesla P100
 
@@ -40,12 +44,12 @@ it does with 96 GB, bit for bit (see "32 GB of RAM").
 > UD-Q4_K_XL is the larger quantization (72 GiB of experts against 49), so fewer of its experts fit on the cards, edits
 > wait for PCIe, and 96 GB of RAM is tight for it (see "Unsloth's UD-Q4_K_XL"). Edge0-145B is a different model: it writes
 > faster than UD-Q4_K_XL and slower than IQ3_S, and reads prompts slower than both; its authors report it a little better
-> at agentic coding, and in our tests its Slovenian is clearly weaker (see "Edge0-145B").
+> at agentic coding, and in our tests it is clearly weaker in a smaller language (see "Edge0-145B").
 
 **Coder** (`setup.sh DATA --coder`, either file): the router picks only from the half of the experts that ISTA-DASLab's
 Coder release keeps. On our server fresh writing and code edits ran 9-11 % faster on IQ3_S, and code edits 43 % faster
 on UD-Q4_K_XL. But it is a different, smaller model: it is worse outside code, and in our tests it ignored an
-instruction given in Slovenian (see "Coder"). With UD-Q4_K_XL it also runs on **32 GB of RAM**, with the same answers as
+instruction given in another language (see "Coder"). With UD-Q4_K_XL it also runs on **32 GB of RAM**, with the same answers as
 with 96 GB (`--model q4_k_xl --coder --ram 32`, see "32 GB of RAM").
 
 The engine is one executable. [Strata](https://github.com/Niko1221/Strata)'s Python server (v0.2.9) drives it and gives

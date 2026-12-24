@@ -23,7 +23,7 @@ line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasonin
 `strata-split-2`'s build for Qwen4-35B-A3B stays in this repository ([docs/QWEN4-35B.md](QWEN4-35B.md),
 `setup.sh --engine split`): it writes a little faster right after a long read (129 against 133 tok/s) and at 137k (124 against 116).
 
-[![Reading with q4e, before and now: 2,060 tok/s at 125 W, 2,406 with the opt-in 185 W while reading](q4e-1223.jpg)](#a-faster-product-for-reading-23-dec-2026)
+![Qwen4-35B-A3B on two Tesla P100, on q4e: 153 tok/s writing, 300 and 312 on code edits, 220 in all for four chats at once, 2,067 reading a 36k prompt at 125 W a card (2,406 with the opt-in 185 W while reading), 768k of context](q4e-1225.jpg)
 
 ## Numbers (8 Dec 2026, 125 W a card)
 
