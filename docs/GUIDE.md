@@ -108,7 +108,9 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   reference path, still f32 in the dense prompt products). `FNX_P5000_ROWS=0` (separate from `FNX_P5000_PF`) puts the
   P100's f16 row kernel back (much slower here). Gate|up of a window of up to 4 rows spreads five lanes over a row's
   chunks (`FNX_P5000_LPR`, default 5; 1 off): a row a lane would give 640 rows five blocks, too few warps to hide the
-  loads.
+  loads. A row whose chunks do not divide by 5 but do divide by 8 or 4 — Qwen4-35B-A3B's gate|up rows, 2,048 values,
+  eight chunks of 256 — now takes 8 lanes (or 4) instead of one, one chunk a lane, and lane 0 adds the parts in chunk
+  order, so its sum is the single-lane kernel's bit for bit.
 - **Everything else stays the P100's kernels.** The attention (prompt, and decode with the profile's `FNX_P100_ATTN_DEC=1`)
   and the dense matrices run the f32/int8 P100 kernels on any sm < 70 build. The sm_60 kernels and the P100 build's bits
   are unchanged: `--p5000` adds sm_61 paths instead of editing the sm_60 ones.

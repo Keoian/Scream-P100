@@ -276,16 +276,24 @@ __global__ void __launch_bounds__(kP5RT) k_p5r_rows(RowArgs a) {
     }
 }
 
-// FNX_P5000_LPR=5 or 10 (1: off): gate|up of a small window (T <= 4; 10 lanes only to T = 2, for shared memory) with L lanes a row,
+// FNX_P5000_LPR=5, 8 or 10 (1: off): gate|up of a small window (T <= 4; 10 lanes only to T = 2, for shared memory) with L lanes a row,
 // lane l the row's chunks l, l + L, ...: a row a lane gives 640 rows 5 blocks, and at T = 1 the card runs 5 warps an SM and waits on
 // its loads. A block is kP5LR rows; the rows' chunks of a round sit CH + 4 floats apart (the lanes' float4 reads in different banks).
 // The lanes' sums meet in shared memory and lane 0 adds them in lane order, so a row's sum does not change from run to run.
+// A row's chunks do not have to divide by 5. Qwen4-35B-A3B's gate|up rows have 2,048 values: eight chunks of 256, so five lanes
+// leave three chunks stranded on two of them and the row keeps one lane. When the chunk count divides by 8 (2,048 values) or 4
+// (1,024), that many lanes take one chunk each, and lane 0 adds them in chunk order. The order is the single-lane kernel's, but
+// each lane rounds its own chunk before the add, so the row's sum differs from the single-lane one in the last bits.
 constexpr int kP5LR = 32;
 inline int p5r_lpr(int T, int K, int CH) {
     static const int lpr = (int) env_int("FNX_P5000_LPR", 5);
     if (lpr <= 1 || T > 4 || K % CH) return 1;
-    if (lpr >= 10 && T <= 2 && (K / CH) % 10 == 0) return 10;
-    return (K / CH) % 5 == 0 ? 5 : 1;
+    const int nch = K / CH;
+    if (lpr >= 10 && T <= 2 && nch % 10 == 0) return 10;
+    if (lpr == 8) return nch % 8 == 0 ? 8 : 1;
+    if (lpr == 4) return nch % 4 == 0 ? 4 : 1;
+    if (nch % 5 == 0) return 5;
+    return nch % 8 == 0 ? 8 : (nch % 4 == 0 ? 4 : 1);
 }
 
 template <int TY, int TT, int L>
@@ -374,6 +382,16 @@ void p5r_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
             if (lpr == 10) {
                 if (T <= 1) k_p5r_rows_l<TY, 1, 10><<<g, kP5LR * 10, smem, s>>>(a);
                 else k_p5r_rows_l<TY, 2, 10><<<g, kP5LR * 10, smem, s>>>(a);
+            } else if (lpr == 8) {
+                if (T <= 1) k_p5r_rows_l<TY, 1, 8><<<g, kP5LR * 8, smem, s>>>(a);
+                else if (T == 2) k_p5r_rows_l<TY, 2, 8><<<g, kP5LR * 8, smem, s>>>(a);
+                else if (T == 3) k_p5r_rows_l<TY, 3, 8><<<g, kP5LR * 8, smem, s>>>(a);
+                else k_p5r_rows_l<TY, 4, 8><<<g, kP5LR * 8, smem, s>>>(a);
+            } else if (lpr == 4) {
+                if (T <= 1) k_p5r_rows_l<TY, 1, 4><<<g, kP5LR * 4, smem, s>>>(a);
+                else if (T == 2) k_p5r_rows_l<TY, 2, 4><<<g, kP5LR * 4, smem, s>>>(a);
+                else if (T == 3) k_p5r_rows_l<TY, 3, 4><<<g, kP5LR * 4, smem, s>>>(a);
+                else k_p5r_rows_l<TY, 4, 4><<<g, kP5LR * 4, smem, s>>>(a);
             } else if (T <= 1) k_p5r_rows_l<TY, 1, 5><<<g, kP5LR * 5, smem, s>>>(a);
             else if (T == 2) k_p5r_rows_l<TY, 2, 5><<<g, kP5LR * 5, smem, s>>>(a);
             else if (T == 3) k_p5r_rows_l<TY, 3, 5><<<g, kP5LR * 5, smem, s>>>(a);
