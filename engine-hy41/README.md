@@ -2,9 +2,8 @@
 
 Our own CUDA engine for Tencent's **Hy4.1 flash** on two 16 GB P100s: 220B parameters, a 155.5B MoE (42 layers, 512 experts each, 16 a token) and a 63.5B
 [Engram](#how-it-works) table. It runs the **official INT4 weights as they are**, not a further quantization. The experts (71 GiB) wait in RAM, a quarter
-of them in VRAM, and the processors compute what is missing. Contexts of up to 512k.
-
-Thinking, tool calls and pictures.
+of them in VRAM, and the processors compute what is missing. Contexts of up to 512k, thinking,
+tool calls and pictures.
 
 Written from scratch with what engine-m5n (Mistral 5 Nano) and engine-ds4 (DeepSeek V4) taught us. New on GitHub since 24 December 2026; it replaces our November test build
 for the older Hy4 flash.
@@ -76,7 +75,7 @@ hf download tencent/Hy4.1-flash-INT4 --local-dir /data/hy41 \
 # the same table in 4.5 bits (36 GB instead of 127): the second file of Xylolabs's GGUF
 hf download Xylolabs/Hy4.1-flash-GGUF Hy4.1-flash-Q4_K_M-00002-of-00002.gguf --local-dir /data/hy41
 
-# an OpenAI-compatible server on 127.0.0.1:8080, ready after about 165 s
+# an OpenAI-compatible server on 127.0.0.1:8080, ready after about three minutes (from a SATA SSD)
 serve/run_server.sh --port 8080 -c 64k --model /data/hy41
 ```
 The server speaks the model's own template: thinking (`reasoning_effort`: `none` turns it off), tool calls, pictures (`image_url` parts with `data:` URLs), streaming, the
