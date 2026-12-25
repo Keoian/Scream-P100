@@ -314,6 +314,19 @@ bytes so a quarter of one comes in aligned loads, the block puts IQ3_S's grid in
 ggml's 16-entry table with `__byte_perm`, and the read decodes both straight to f16. A window uses 1 row a warp at T = 1 and 2
 above (`Q4E_IQ_RPW`; `Q4E_OFF=iqsmem`: the grid from global memory); every way gives the same bits.
 
+**UD-Q2_K_XL** (Unsloth, first shard 16.2 GB; the second is UD-Q3_K_XL's) adds IQ3_XXS gate/up experts (ggml type 18) and IQ3_S /
+IQ4_XS *down* experts to the types above; its other tensors are types q4e already had (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, F32, F16,
+BF16). IQ3_XXS rows are repacked at load (`repack_iq3xxs`) into IQ3_S's 112-byte superblocks: the sign indices expanded to sign
+bytes, the 4-bit scales into IQ3_S's scale nibbles (ggml's `d (0.5 + sc) 0.5` is IQ3_S's `d (1 + 2 sc)` times 1/4, applied in
+f32 by the kernels, because d / 4 would be an f16 subnormal), and bit 0 of the superblock's pad byte marks the type so the
+kernels read `iq3xxs_grid` (rows 512-767 of the same table) instead of `iq3s_grid`: every IQ3_S kernel and the read run on it
+unchanged, and a model may mix both in one layer. The IQ3_S / IQ4_XS down experts use the generic down kernels. 64k of context
+fits on 2x12 GB (`--max-context 65536`; 32k with UD-Q3_K_XL).
+
+Not measured: UD-Q2_K_XL's quality against llama.cpp (no KL run yet). What has been checked is the repack, which reproduces ggml's
+IQ3_XXS decoder exactly on 20,000 random superblocks (PR #90 review), and that UD-Q3_K_XL is unchanged: byte-identical replies
+before and after on three prompts, within 1.3 % in time.
+
 The room it frees goes to the K/V cache on the cards: at load 5.81 GB stay free a card (UD-Q4_K_XL: 3.01 GB), and slot 0 keeps
 270,532 positions on the cards instead of 21,792, so a long conversation reads less from host memory. Measured in one window
 (12 Dec 2026, 125 W a card, the four-chat config, both weights):
