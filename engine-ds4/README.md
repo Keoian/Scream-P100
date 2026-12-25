@@ -218,6 +218,7 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_PF_CPU` / `DS4_PF_SPEC` | 1.3 / 768 | a pick's cost on the CPU in a chunk shorter than `DS4_PF_SPEC` (0: no CPU there) |
 | `DS4_GUESS` / `DS4_FILL` | 1 / 0 | copies ahead a layer; copies behind for experts the CPU computed |
 | `DS4_SLOTS` / `DS4_VRAM_KEEP_MIB` | what fits / 150 | expert slots a card; VRAM left free |
+| `DS4_Q5` | 1, `sm_60` builds: 0 | matrices that are Q5_K in the file stay at 6 bits a weight instead of Q8_0's 8.5; the memory goes to expert slots |
 | `DS4_P2P`, `DS4_OUT4`, `DS4_FUSE` | 1 | 0: through host memory; the output in 8 bits; separate join kernels |
 | `DS4_EFFORT`, `DS4_TEMP`, `DS4_TOP_P` | high, 0.6, 0.95 | the server's defaults (ours, not DeepSeek's recommendation) |
 
