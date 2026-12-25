@@ -3626,6 +3626,15 @@ struct Engine {
         const long guard = park_guard;   // (one park_slot only, whatever it does)
         park_guard = -1;
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
+        // a read prompt (23 Dec): slot 0 parked right after a prompt read, before a token was written (its checkpoint is the
+        // prompt's last token but one), is parked as at_ckpt: the same prompt comes back when its request lost slot 0 to another
+        // conversation between the read and the first token (a BGEN refused, the request tried again).
+        // Parked whole, it was as long as the prompt, and park_find's "n - 1 tokens at most" passed it over: 234,341 tokens read
+        // again whole, 130 s, with the conversation in the pool. It keeps the usual parking's right to throw out the oldest (a
+        // whole conversation's, not a prompt park's). Q4E_PARK_READ_CKPT=0: as before
+        static const bool rck = [] { const char* e = std::getenv("Q4E_PARK_READ_CKPT"); return !(e && std::string(e) == "0"); }();
+        const bool read_ck = rck && !at_ckpt && s == 0 && ck_pos > 0 && ck_pos + 1 == (int) hist.size() && !k[0].slots.empty();
+        if (read_ck) at_ckpt = true;
         if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
         const int npos = (int) h.size();
@@ -3683,7 +3692,7 @@ struct Engine {
             // with a small pool, the prompt park of the turn a swap had brought in threw out the conversation the swap had just
             // parked, and that agent's next turn was read whole (Q4E_PARK_PROMPT_EVICT=1: as before)
             static const bool pevict = [] { const char* e = std::getenv("Q4E_PARK_PROMPT_EVICT"); return e && std::string(e) == "1"; }();
-            if (o < 0 && ((!at_ckpt && !soft) || pevict)) o = pick(false);
+            if (o < 0 && (((!at_ckpt || read_ck) && !soft) || pevict)) o = pick(false);
             if (o < 0) break;
             std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
                          family(park[(size_t) o]) ? "an older form of the one parked now" : "the oldest");
