@@ -313,7 +313,7 @@ $("about-back").addEventListener("click",()=>setAbout(false));
 if(location.hash==="#about") setAbout(true);
 async function tick(){
   try{const r=await fetch("monitor/data",{cache:"no-store"}); if(!r.ok) throw 0; render(await r.json());}
-  catch(e){$("pill").dataset.s="loading"; $("pill-text").textContent="Unreachable";}
+  catch(e){$("pill").dataset.s="loading"; $("pill-text").textContent="Unreachable"; $("state-label").textContent="Unreachable"; $("state-detail").textContent=""; $("state-bar").style.width="0%";}
 }
 tick(); setInterval(tick,1000);
 </script></body></html>
