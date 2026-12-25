@@ -170,11 +170,6 @@ function fillSpeedRange(d, kind = "requests") {
     el.title = v ? `The slowest and the fastest of the last ${fmt(v.n)} ${kind}.` : "";
   }
 }
-// Client-side fallback history, used only until the running mg_server is restarted:
-// the server-side sampler lives in mg_server.py, but this page is re-read on mtime,
-// so it must work on the old feed too. Same rules as _monitor_sample: decode = 2 s
-// window, prefill = cumulative mean over n_done, 0.0 when the phase is not running, last 60.
-let fbDec = [], fbPre = [], fbWin = [], fbStart = 0, fbReq = null, fbPreFrozen = null;
 // Disk popup: one button on the label line (never wraps the label, never grows the card) opening an
 // exclusive popup of drives: clicking a drive shows only that drive, `All` shows every drive.
 // Selection persists as a JSON array in localStorage (a plain name
@@ -215,30 +210,6 @@ function diskBuildMenu(names){
   menu.append(mk("__all__","All",null));
   names.forEach((n,i)=>menu.append(mk(n,n,DISK_COLORS[i%DISK_COLORS.length])));
 }
-function fallbackSample(d, phase, now) {
-  const key = d.requests + ":" + d.n_total;
-  if (key !== fbReq) { fbReq = key; fbStart = now; fbWin = []; fbPreFrozen = null; }
-  if (phase === "generating") {
-    fbWin.push([now, d.n_decoded]);
-    while (fbWin.length && now - fbWin[0][0] > 2000) fbWin.shift();
-    let rate = null;
-    if (fbWin.length >= 2 && fbWin[fbWin.length - 1][0] - fbWin[0][0] >= 250)
-      rate = (fbWin[fbWin.length - 1][1] - fbWin[0][1]) / (fbWin[fbWin.length - 1][0] - fbWin[0][0]) * 1000;
-    else if (d.n_decoded > 0) rate = d.n_decoded / Math.max(250, now - fbStart) * 1000;
-    fbDec.push(rate ?? 0); fbPre.push(0);
-    return { tok_s: rate, prefill_tok_s_mean: fbPreFrozen };
-  }
-  fbWin = [];
-  if (phase === "reading") {
-    const rate = d.n_done > 0 && now > fbStart ? d.n_done / ((now - fbStart) / 1000) : null;
-    fbPreFrozen = rate;
-    fbDec.push(0); fbPre.push(rate ?? 0);
-    return { tok_s: null, prefill_tok_s_mean: rate };
-  }
-  fbPreFrozen = null;
-  fbDec.push(0); fbPre.push(0);
-  return { tok_s: null, prefill_tok_s_mean: null };
-}
 function render(d){
   const phase=!d.ready?"loading":d.busy?(d.n_decoded>0?"generating":"reading"):"idle";
   // Real current rates only: decode = 2 s window while generating, prefill = this request's
@@ -246,18 +217,12 @@ function render(d){
   // lives in About (speed_mean, the mean of per-request t/s), not in these current-rate boxes.
   const avgDec=d.predicted_seconds>0&&d.predicted>0?d.predicted/d.predicted_seconds:null;
   const avgPre=d.prompt_seconds>0&&d.prompt_tokens>0?d.prompt_tokens/d.prompt_seconds:null;
-  const useServerHist=!!d.history;  // a restarted mg_server feeds the graphs; until then, fall back
-  const fb=useServerHist?null:fallbackSample(d,phase,performance.now());
-  if(useServerHist){fbDec=[];fbPre=[];fbWin=[];}
-  fbDec=fbDec.slice(-60); fbPre=fbPre.slice(-60);
-  const liveDec=d.tok_s??fb?.tok_s??null, livePre=d.prefill_tok_s_mean??fb?.prefill_tok_s_mean??null;
+  const liveDec=d.tok_s??null, livePre=d.prefill_tok_s_mean??null;
   const dec=phase==="generating"?(liveDec??avgDec):0;
   const pre=(phase==="reading"||phase==="generating")?(livePre??avgPre):0;
   setVal("val-decode",dec,1); setVal("val-prefill",pre,0);
   if(d.speed_range) fillSpeedRange(d);
-  else if(fb){const mk=a=>{const v=a.filter(x=>x>0);return v.length?{min:Math.min(...v),max:Math.max(...v),n:v.length}:null;};
-    fillSpeedRange({speed_range:{decode:mk(fbDec),prefill:mk(fbPre)}},"samples in the last 60 s");}
-  spark("sp-speed",useServerHist?d.history.tok_s:fbDec); spark("sp-prefill",useServerHist?d.history.prefill_tok_s_mean:fbPre);
+  spark("sp-speed",d.history.tok_s); spark("sp-prefill",d.history.prefill_tok_s_mean);
   $("speed-card").classList.toggle("act-decode",phase==="generating");
   $("speed-card").classList.toggle("act-prefill",phase==="reading");
   const pill=$("pill"); pill.dataset.s=phase;
@@ -290,7 +255,7 @@ function renderAbout(d){
   $("ab-prompt").textContent=fmt(d.prompt_tokens)+" tokens"+(d.prompt_seconds?(" in "+fmt(d.prompt_seconds,1)+" s"):"");
   $("ab-cached").textContent=fmt(d.cached_tokens)+" tokens";
   $("ab-info").textContent=d.info||"\u2013";
-  const sm=d.speed_mean||{};  // plain mean of per-request t/s since engine start (server-side); falls back to the run totals until the restart
+  const sm=d.speed_mean||{};  // plain mean of per-request t/s since engine start (server-side)
   const avgDec=sm.decode!=null?sm.decode:(d.predicted_seconds>0&&d.predicted>0?d.predicted/d.predicted_seconds:null);
   const avgPre=sm.prefill!=null?sm.prefill:(d.prompt_seconds>0&&d.prompt_tokens>0?d.prompt_tokens/d.prompt_seconds:null);
   $("ab-avg-decode").textContent=avgDec!=null?fmt(avgDec,1)+" t/s":"\u2013";
@@ -304,15 +269,15 @@ function setAbout(open){
   history.replaceState(null,"",open?"#about":location.pathname+location.search);
 }
 function diskShow(rd,wr,series,n){
-  const diskFmt=(v)=>v==null?null:v>=1024?[fmt(v/1024,2),"GB/s"]:[fmt(v,v<10?1:0),"MB/s"];
+  const diskFmt=(v)=>v==null?null:v>=1024?[fmt(v/1024,2),"GiB/s"]:[fmt(v,v<10?1:0),"MiB/s"];
   const df=diskFmt(rd);
   $("val-disk").innerHTML=df?df[0]+"<small>"+df[1]+"</small>":"–";
-  $("sub-disk").textContent=(wr!=null?("write "+fmt(wr,1)+" MB/s"):"")+(n>1?" · "+n+" disks":"");
+  $("sub-disk").textContent=(wr!=null?("write "+fmt(wr,1)+" MiB/s"):"")+(n>1?" · "+n+" disks":"");
   sparkMulti("sp-disk",series);
 }
 function diskRender(d){
   const disks=d.disks||{}, names=Object.keys(disks), pop=$("disk-popper");
-  if(!names.length){ pop.hidden=true; diskMenuKey=""; diskPicked=null; diskShow(d.disk_read_mb,d.disk_write_mb,d.history?[{values:d.history.disk_read_mb,color:DISK_COLORS[0]}]:[],1); return; }
+  if(!names.length){ pop.hidden=true; diskMenuKey=""; diskPicked=null; diskShow(d.disk_read_mb,d.disk_write_mb,[{values:d.history.disk_read_mb,color:DISK_COLORS[0]}],1); return; }
   pop.hidden=false;
   const key=names.join(",");
   if(key!==diskMenuKey){ diskMenuKey=key; diskPicked=diskSaved(); diskBuildMenu(names); }
@@ -324,7 +289,7 @@ function diskRender(d){
   const btn=$("disk-btn");
   btn.style.setProperty("--chip",sel.length===names.length?"var(--ink-muted)":DISK_COLORS[names.indexOf(sel[0])%DISK_COLORS.length]);
   $("disk-btn-label").textContent=sel.length===names.length?"All":sel[0];
-  const rateFmt=v=>v==null?"\u2013":fmt(v,1)+" MB/s";
+  const rateFmt=v=>v==null?"\u2013":fmt(v,1)+" MiB/s";
   for(const b of $("disk-menu").children){
     b.setAttribute("aria-pressed",String(b.dataset.disk==="__all__"?sel.length===names.length:sel.includes(b.dataset.disk)));
     b.querySelector(".rate").textContent=b.dataset.disk==="__all__"?rateFmt(d.disk_read_mb):rateFmt(disks[b.dataset.disk]?disks[b.dataset.disk].read:null);

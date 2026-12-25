@@ -491,7 +491,7 @@ def _speed_stats():
     # card's idle numbers instead of repeating them to the decimal.
     rng, mean = {}, {}
     for key in ("decode", "prefill"):
-        v = [r[key] for r in SPEED_WIN if r.get(key) not in (None, 0) and r[key] > 0]
+        v = [r[key] for r in list(SPEED_WIN) if r.get(key) not in (None, 0) and r[key] > 0]
         rng[key] = {"min": min(v), "max": max(v), "n": len(v)} if v else None
         mean[key] = round(sum(v) / len(v), 2) if v else None
     return {"range": rng, "mean": mean}
@@ -754,7 +754,7 @@ def monitor_data():
             "disks": LIVE_RATE.get("disks", {}),
             "history": {"tok_s": list(MON_HIST["tok_s"]), "prefill_tok_s_mean": list(MON_HIST["prefill_tok_s_mean"]),
                         "disk_read_mb": list(MON_HIST["disk_read_mb"]),
-                        "disk": {name: list(dq) for name, dq in MON_HIST["disk"].items()}},
+                        "disk": {name: list(dq) for name, dq in list(MON_HIST["disk"].items())}},
             "speed_range": ss["range"], "speed_mean": ss["mean"]}
 
 
@@ -816,7 +816,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path == "/monitor/data":
+        if path == "/monitor/data" and not A.no_webui:
             return self._send(200, monitor_data())
         if path in ("/", "/monitor") and not A.no_webui:
             return self._send(200, render_monitor(), "text/html; charset=utf-8")
@@ -1056,7 +1056,8 @@ if __name__ == "__main__":
     if A.mmproj:
         VIS = Vis()   # the picture encoder, kept up beside the engine (its first encode starts it)
     threading.Thread(target=lambda: TOK.ids("", False), daemon=True).start()   # the tokenizer up before the first request
-    threading.Thread(target=_monitor_loop, daemon=True).start()  # the Speed graphs' 1 s history, as in Strata's telemetry
+    if not A.no_webui:  # the Speed graphs' 1 s history, as in Strata's telemetry; --no-webui turns the whole monitor off
+        threading.Thread(target=_monitor_loop, daemon=True).start()
     srv = ThreadingHTTPServer((A.host, A.port), H)
     srv.daemon_threads = True
     print(f"mg_server: {A.alias} on {A.host}:{A.port}, ctx {A.ctx}", file=sys.stderr, flush=True)

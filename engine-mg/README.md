@@ -231,7 +231,7 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
 - **Power:** the cards' limits stay as you set them. `MG_READ_POWER=185:1024` (opt-in) raises them to 185 W while a read of
   1024+ tokens runs (needs password-less `sudo -n nvidia-smi -pl`).
 - **Monitor:** `/` and `/monitor` serve a dark mini page (Model state, Speed graphs, Context fill, Disk read per whole disk
-  from `/proc/diskstats`), fed by `/monitor/data` every 1 s; `--no-webui` hides it. The page is `serve/monitor.html`, re-read
+  from `/proc/diskstats`), fed by `/monitor/data` every 1 s; `--no-webui` turns it all off (page, feed and sampler). The page is `serve/monitor.html`, re-read
   when its mtime changes, so editing it needs no restart.
 - `make_mg_server.py` shows how `mg_server.py` was made from engine-m5n's `m5n_server.py` of commit `20cfdb11`: the template, the reply's
   parser and the defaults change; the rest is the same. `m5n_server.py` has gone its own way since then and the script no longer runs on
