@@ -1825,7 +1825,7 @@ none of them was measured on another machine.
   Muse Glimmer 1.5 with its drafter: 70 tok/s on a story and 106 on code (53 without drafts), reading 3k / 12k / 25k tokens at
   435 / 430 / 413. A 220k-token read ran at 187 tok/s with one card at 79 °C, probably slowed down by heat: watch both cards'
   temperature on long prompts. For comparison, two P100 without P2P on another user's machine (Neon-Pumpkin, #86, 24 Dec, `c97ef29`,
-  `-c 1m`, up to 210 W a card, 66 °C, the clocks at 1,328 MHz all the time) read 3.7k / 32.8k / 220k tokens at 468 / 456 / 302: so much
+  `-c 1048576`, up to 210 W a card, 66 °C, the clocks at 1,328 MHz all the time) read 3.7k / 32.8k / 220k tokens at 468 / 456 / 302: so much
   of the slowdown is the depth itself.
 - **Three or four cards in one engine:** Strata's code has them; this port runs on two. A four-card
   build is an opt-in proof of concept (`build.sh --4x`, [POC-4X.md](POC-4X.md)).

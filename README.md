@@ -474,7 +474,7 @@ We build and measure on the Tesla P100 (sm_60). These builds run the same engine
 | 2× Tesla M40 24 GB | `strata-split-2` (branch `m40-2x`) · Flash-Next IQ3_XXS, 256k | 45.7 | 62.9 / 66.7 | 420 | us, 20 Nov |
 | 2× **Tesla P40 24 GB** (sm_61) | `q4e` (the Titan Xp build) · Qwen4-35B-A3B UD-Q4_K_XL, 384k | 117.9 | | 1,076 (12k) | spamferkel |
 | 2× **Titan Xp 12 GB** (sm_61) | `m5n` · Mistral 5 Nano MXFP4, 64k, read in FP32 ([how](engine-m5n/README.md#other-cards)) | 79.6 | | 1,137 (14k) | dexmac221 |
-| 2× **Tesla P40 24 GB** (sm_61) | `m5n` · Mistral 5 Nano MXFP4, 256k, read in FP32 ([how](engine-m5n/README.md#other-cards)) | 70.6 | | 1,176 (14k) | spamferkel |
+| 2× **Tesla P40 24 GB** (sm_61) | `m5n` · Mistral 5 Nano MXFP4, 256k, read in FP32 ([how](engine-m5n/README.md#other-cards)) | 70.5 | | 1,176 (14k) | spamferkel |
 | 2× **Quadro P5000 16 GB** (sm_61) | `q4e --p5000` · Qwen4-35B-A3B UD-Q4_K_XL, 768k | 81 | | 696 | mdh-technics |
 | 2× **Quadro K6000 12 GB** (sm_35, Kepler) | `q4e`, `ARCH=sm_35` with CUDA 11.8 · Qwen4-35B-A3B UD-Q3_K_XL, 40k | 55.8 | 76.2 / 78.9 | 134.6 | technomonkey58 |
 | 2× Quadro P5000 16 GB | `strata-split-2 --p5000` · Flash-Next IQ3_S, 512k | 46.9 | 58.9 / 60.9 | 487 | mdh-technics |
@@ -834,6 +834,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 25 Dec 2026 | 🤝 **Two contributions are merged.** Muse Glimmer 1.5's server has a **monitor page** for the browser: what the model is doing, its speeds, the context in use and the disks (Neon-Pumpkin, #89; [more](engine-mg/README.md#serving-serve)). And q4e loads the smaller **UD-Q2_K_XL** of Qwen4-35B-A3B, which fits 64k of context on two **12 GB** P100s, where UD-Q3_K_XL fits 32k. Its quality has not been measured yet (ajoakim, #90; [more](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl)) |
 | 25 Dec 2026 | 🐋 **The DeepSeek engine builds and runs on processors without AVX-512 VNNI**: there the cards compute every expert. Before, the program ended with SIGILL at its start, which dexmac221 found on a machine with an RTX 4070 and an RTX 3060, where V4.1 Flash, 552B, writes at **28 tok/s** ([more](engine-ds4/README.md#other-machines)) |
 | 25 Dec 2026 | 🐧 **Hy4.1 flash reads a text it has never seen as fast as a known one**: 16,384 tokens at **761-789 tok/s** at the same 125 W (689 the day before). The quarter of the Engram table that a prompt needs first now waits in page-locked RAM; the rest comes from the SSD while the cards compute. After another model it starts in 188 s instead of 227, a conversation of 32,000 tokens is set aside in 0.2 s instead of 0.7, and a slow half minute no longer leaves the writing slower until the next start ([more](engine-hy41/README.md#what-was-tried-and-what-it-brought)) |
 | 24 Dec 2026 (late night) | 🖼️ **Hy4.1 flash sees pictures**: the model's own encoder runs on both cards, a 1600 × 900 picture takes **1.2 s** and is read like text; two pictures in a chat are compared, and a later turn reuses them. Text speeds are the same ([more](engine-hy41/README.md#how-it-works)). This page has new pictures for every engine |
@@ -888,8 +889,8 @@ fork, DeepInfer, Strata PR #4274 and Strata 0.2.12, JustVugg's Colibri engine no
 Each is credited in the [full guide](docs/GUIDE.md#credits-and-license) and [NOTICE.md](NOTICE.md).
 
 Contributors, thank you: **Keoian** (drafting, kernels and the CPU expert path), **danieldiaspt** (pictures),
-**mdh-technics** (the Quadro P5000 builds), **spamferkel** (the P40 profile and tests), **technomonkey58** (q4e on Kepler), **dexmac221** (q4e and Mistral 5 Nano on two Titan Xp, DeepSeek V4.1 Flash on two RTX cards), **Leachman-p100** (`FNX_ROWS_K2560`, four P100s on `main`),
-**ggppdk** (GGUF loading, `--rope-scaling none`), **plutext** (q4e on two M40s), **Neon-Pumpkin** (pictures for Muse Glimmer 1.5), **bicktwister** (the MI25 port,
+**mdh-technics** (the Quadro P5000 builds), **spamferkel** (the P40 profile and tests, Mistral 5 Nano on two P40s), **technomonkey58** (q4e on Kepler), **dexmac221** (q4e and Mistral 5 Nano on two Titan Xp, DeepSeek V4.1 Flash on two RTX cards), **Leachman-p100** (`FNX_ROWS_K2560`, four P100s on `main`),
+**ggppdk** (GGUF loading, `--rope-scaling none`), **plutext** (q4e on two M40s), **Neon-Pumpkin** (pictures and the monitor page for Muse Glimmer 1.5), **ajoakim** (UD-Q2_K_XL on q4e), **bicktwister** (the MI25 port,
 [Scream-GFX900](https://github.com/bicktwister/Scream-GFX900)), and everyone who sent numbers from their machines.
 
 Built on this work: **KorbenDallas501**'s [patch for PrismML's llama.cpp fork](https://github.com/KorbenDallas501/Bonsai-2.5-27B-on-a-Tesla-P100),

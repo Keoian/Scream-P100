@@ -106,6 +106,11 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **25 Dec 2026:** 🤝 **Two contributions merged.**
+  - **A monitor page for Muse Glimmer 1.5** (Neon-Pumpkin, [#89](https://github.com/Megla123/Scream-P100/pull/89)): `/` and `/monitor` of `mg_server.py` show the model's state, both speeds, the context in
+    use and the disks, once a second; `--no-webui` turns it all off. The replies' `timings` now report the real draft counts. Tested by us with a stand-in engine, not with the real model.
+  - **UD-Q2_K_XL of Qwen4-35B-A3B on q4e** (ajoakim, [#90](https://github.com/Megla123/Scream-P100/pull/90)): IQ3_XXS experts are repacked at load into IQ3_S's layout, exactly. On the contributor's two P100 12 GB
+    64k of context fits (32k with UD-Q3_K_XL); it wrote 130-140 tok/s and read a 42k-token prompt at 1,675-1,736 (125-150 W). No KL against llama.cpp yet. UD-Q3_K_XL gives the same replies as before.
 - **25 Dec 2026:** 🐋 **engine-ds4 on processors without AVX-512 VNNI.** `build.sh` compiled the CPU's experts for AVX-512 everywhere, so on an older Xeon V4.1 Flash ended with SIGILL before `main()`
   (dexmac221, [#93](https://github.com/Megla123/Scream-P100/issues/93)). Now it looks at the processor: with AVX-512 VNNI the build is the one of before, without it the CPU's code is left out and the cards compute
   every expert. A build like that used to give the CPU's share to plain test code: on a small random model it wrote 11 tok/s instead of 62. And a program built for AVX-512

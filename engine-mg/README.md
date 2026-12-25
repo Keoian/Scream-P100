@@ -348,4 +348,4 @@ Other switches:
 - The drafter is Meta's DFlash 2; its math follows llama.cpp's `dflash.cpp` and `dflash2.cpp`, and its attention and top-16 come from our
   engine-inkling2.
 - The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from engine-q4e.
-- Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd.
+- Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd, and so is the monitor page (`serve/monitor.html`, #89).
