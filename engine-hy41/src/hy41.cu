@@ -708,6 +708,7 @@ struct Engine {
     }
     void load() {
         lim = std::min(a.layers, NL);
+        if (lim > 1 && !CpuExperts::supported()) throw std::runtime_error("hy41: the processor has no AVX-512 (F, BW, DQ, VL)");
         const double t0 = now_s();
         int nd = 0;
         CK(cudaGetDeviceCount(&nd));
@@ -796,7 +797,6 @@ struct Engine {
         });
         CK(cudaSetDevice(K[0].dev));
         if (!a.virt && !K[0].cpus.empty()) pin_to({K[0].cpus[0]});
-        if (lim > 1 && !CpuExperts::supported()) throw std::runtime_error("hy41: the processor has no AVX-512 (F, BW, DQ, VL)");
         if (!a.virt && env_i("HY41_SAY_CORES", 0)) for (Card& C : K) { std::fprintf(stderr, "hy41: card %d: node %d, cores", C.c, card_node(C.dev)); for (int x : C.cpus) std::fprintf(stderr, " %d", x); std::fprintf(stderr, "\n"); }
         std::fprintf(stderr, "hy41: %d expert halves of %d in VRAM a card, loaded in %.1f s\n", K[0].ns, (lim - 1) * NE, now_s() - t0);
     }
