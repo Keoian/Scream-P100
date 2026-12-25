@@ -33,6 +33,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <cstdlib>
@@ -562,6 +563,18 @@ struct Engine {
         for (int r = 0; r < rows; ++r)
             for (int g = 0; g < groups; ++g) std::memcpy(dst + ((size_t) (r / 16) * groups + g) * 32 + r % 16 * 2, src + r * stride + g * 2, 2);
     }
+    // large files beside the model's folder and in the folders there: other models, which Linux keeps in RAM after they ran. (What a program still maps stays)
+    static void forget_others(const std::string& dir) {
+        namespace fs = std::filesystem;
+        std::error_code e, x;
+        const fs::path up = fs::canonical(dir, e).parent_path();
+        if (e || up == up.root_path()) return;
+        for (fs::recursive_directory_iterator it(up, fs::directory_options::skip_permission_denied, e), end; !e && it != end; it.increment(e)) {
+            if (it.depth() > 0) it.disable_recursion_pending();
+            if (!it->is_regular_file(x) || it->file_size(x) < 1u << 30) continue;
+            if (const int fd = ::open(it->path().c_str(), O_RDONLY | O_CLOEXEC); fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), ::close(fd);
+        }
+    }
     static void rd(int fd, void* p, size_t n, size_t off) {
         for (size_t at = 0; at < n;) {
             const ssize_t k = pread(fd, (uint8_t*) p + at, n - at, off + at);
@@ -574,6 +587,7 @@ struct Engine {
         const size_t bl = (NE * HALF_EXP + (2 << 20) - 1) / (2 << 20) * (2 << 20);
         for (Card& C : K) C.half.assign(NL * NE, nullptr);
         auto give = [&](Card& C, int il, uint8_t* p) { for (int e = 0; e < NE; ++e) C.half[il * NE + e] = p + e * HALF_EXP; };
+        bool table = false;   // room for the Engram table's first layer (keep_table)
         if (a.virt)
             for (int il = 1; il < lim; ++il) for (Card& C : K) give(C, il, ram_block(bl, -1));
         else {   // page-locked memory cannot be swapped out: a clear no before the machine runs out
@@ -583,6 +597,8 @@ struct Engine {
                 std::snprintf(m, sizeof m, "hy41: the experts need %.1f GB of page-locked RAM and %.0f GB left free, only %.1f GB can be page-locked now", want, leave, have);
                 throw std::runtime_error(m);
             }
+            const double t = EG_OFF[16] * EGB / 1e9;
+            if (table = keep && want + t + env_i("HY41_SPARE_MIB", 4096) * 1.048576e-3 <= have; keep && !table) std::fprintf(stderr, "hy41: too little free RAM to keep the Engram table's first layer (%.1f GB): new texts are read a little slower\n", t);
         }
         std::vector<const StTensor*> T;
         for (int il = 1; il < lim; ++il) {
@@ -591,8 +607,8 @@ struct Engine {
             T.push_back(&need(p + "down_proj_packed", {NE, LAT, FE / 8})), T.push_back(&need(p + "down_proj_scale", {NE, LAT, FE / 128}));
         }
         // A card's experts must lie beside its processor. Cached files can fill that memory (a model just downloaded, the weights that went to the cards, the Engram
-        // table after the last run); then the driver takes free pages of the other one: 13 of card 1's 38 GB after a copy, and writing was 10 to 15 % slower. So our
-        // files leave the page cache first
+        // table after the last run, the model that ran before); then the driver takes free pages of the other one: 13 of card 1's 38 GB after a copy, and writing was 10
+        // to 15 % slower. So these files leave the page cache first
         if (!a.virt && !access("/sys/devices/system/node/node1", F_OK)) {
             std::map<int, double> want;
             for (Card& C : K) want[card_node(C.dev)] += (double) bl * (lim - 1) / 1e9;
@@ -601,6 +617,7 @@ struct Engine {
             size_t off = 0;
             if (tight() >= 0 && et && eg->place(et->data, fd, off)) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             if (tight() >= 0) M.forget();   // (what is not an expert is on the cards by now)
+            if (tight() >= 0) forget_others(a.model);
             if (const int n = tight(); n >= 0 && node_mem(n).second > 4)
                 std::fprintf(stderr, "hy41: %.0f GB of other cached files lie in processor %d's memory, so a part of its card's experts goes to the other one, from where it reads them slower\n", node_mem(n).second, n);
         }
@@ -627,6 +644,22 @@ struct Engine {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             if (!ok) ++bad;
+        });
+        if (table) pin.emplace_back([&] {   // behind the experts, beside the processor with more room
+            while (there[lim - 1].load() < NC) { if (bad) return; std::this_thread::sleep_for(std::chrono::milliseconds(20)); }
+            const Card& C = K[node_mem(card_node(K[1].dev)).first > node_mem(card_node(K[0].dev)).first];
+            pin_to(node_cpus(card_node(C.dev)));
+            bool ok = cudaSetDevice(C.dev) == cudaSuccess;
+            std::vector<uint8_t*> v;
+            for (uint64_t r = 0; r < EG_OFF[16] && ok; r += 1ull << KLOG) {
+                const size_t n = std::min<uint64_t>(1ull << KLOG, EG_OFF[16] - r) * EGB;
+                void* q = nullptr;
+                if (!(ok = cudaHostAlloc(&q, n, cudaHostAllocDefault) == cudaSuccess)) break;
+                { std::lock_guard<std::mutex> g(ram_mu); ram.push_back({(uint8_t*) q, n, true}); }
+                v.push_back((uint8_t*) q);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (ok) kept = std::move(v);
         });
         std::atomic<long> waited{0};
         par_for((lim - 1) * NE / EB, env_i("HY41_LOAD_THREADS", 12), [&](int k) {
@@ -655,6 +688,8 @@ struct Engine {
     }
     std::mutex ram_mu;
     void release() {   // a thread a card: 21 s for the 77 GB (one block after the other: 26)
+        leaving = true;
+        { std::lock_guard<std::recursive_mutex> g(spare_mu); }   // (what is still being read into this RAM ends first)
         for (Card& C : K) if (C.s && cudaSetDevice(C.dev) == cudaSuccess) cudaStreamSynchronize(C.s), cudaStreamSynchronize(C.cp);
         std::vector<Block> all;
         { std::lock_guard<std::mutex> g(ram_mu); all.swap(ram); }
@@ -662,6 +697,7 @@ struct Engine {
         std::atomic<size_t> at{0};
         std::vector<std::thread> th;
         for (int c = 0; c < NC; ++c) th.emplace_back([&] {
+            pin_to(helper_cpus);
             for (size_t i; (i = at.fetch_add(1)) < all.size();) {
                 if (all[i].pinned) cudaFreeHost(all[i].p), std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 else munmap(all[i].p, all[i].n);
@@ -741,6 +777,7 @@ struct Engine {
             std::fill(C.ss.begin() + ns, C.ss.end(), INFINITY);
             for (int i = 0; i < NTRANS; ++i) C.tr[i] = (int) ns + i;
             C.cpus = a.virt ? node_cpus(0) : card_cpus({K[0].dev, K[1].dev}, C.c);
+            if (!a.virt && C.cpus.size() > 1) helper_cpus.insert(helper_cpus.end(), C.cpus.begin() + 1, C.cpus.end());
         }
         // threads: 1: card 1's launcher, 2 and 3: the cards' services, 4 ..: Engram readers. A node's first core launches, the others compute experts
         const int readers = env_i("HY41_READERS", 8);
@@ -762,40 +799,58 @@ struct Engine {
         if (lim > 1 && !CpuExperts::supported()) throw std::runtime_error("hy41: the processor has no AVX-512 (F, BW, DQ, VL)");
         if (!a.virt && env_i("HY41_SAY_CORES", 0)) for (Card& C : K) { std::fprintf(stderr, "hy41: card %d: node %d, cores", C.c, card_node(C.dev)); for (int x : C.cpus) std::fprintf(stderr, " %d", x); std::fprintf(stderr, "\n"); }
         std::fprintf(stderr, "hy41: %d expert halves of %d in VRAM a card, loaded in %.1f s\n", K[0].ns, (lim - 1) * NE, now_s() - t0);
-        if (lim > 1 && keep == 2) keep_table();
-        else if (lim > 1 && keep) std::thread([this] { keep_table(); }).detach();
     }
 
-    // ---------------------------------------------------------------- the Engram table's pages
-    // The table (33 GiB) stays on the disk, and a new text needs 64 rows a token from places all over it, faster than a SATA SSD reads them. So its pages
-    // from the start on, which is layer by layer, fill the RAM nobody needs: with layer 1's there a chunk need not wait, the later layers' are
-    // read while the cards compute. Every piece is read twice, for Linux takes pages that were touched once first when it needs room
-    int keep = env_i("HY41_KEEP", 1);   // 0: not, 1: in the background while nothing is asked, 2: before going on (tests)
+    // ---------------------------------------------------------------- the Engram table's first layer in RAM
+    // The table (33 GiB) stays on the disk, and a new text needs 64 rows a token from places all over it, faster than a SATA SSD reads them. The rows of layers
+    // 11, 21 and 31 come while the cards compute; layer 1 needs its own when a chunk has hardly begun. So its quarter of the table is read into page-locked RAM
+    // while no prompt is read. In the page cache it did not stay: every 54 bytes that a new text needs bring 4 KiB, and 100,000 tokens later a quarter of it was gone
+    static constexpr int EGB = EDIM / 32 * 18, KLOG = 24;   // bytes a row; rows a block (2^KLOG)
+    int keep = env_i("HY41_KEEP", 1);     // 0: not, 1: in the background, 2: before going on (tests)
+    std::vector<uint8_t*> kept;           // its blocks (experts() takes them)
+    std::atomic<uint64_t> kept_rows{0};   // the rows that are in them
+    std::function<void()> then;           // what else can be made ready while nothing is asked
+    std::recursive_mutex spare_mu;        // held while the thread behind these two touches RAM (recursive: an error there comes to release() too)
+    std::atomic<bool> leaving{false};
     std::atomic<int> at_work{0};
-    std::atomic<double> work_end{0};
+    std::atomic<double> work_end{0}, wrote{-1};   // when the last chunk ended, and the last window
     struct Working { Engine& e; Working(Engine& x) : e(x) { ++e.at_work; } ~Working() { e.work_end = now_s(), --e.at_work; } };
-    static size_t mem_of(const char* key) {   // bytes, from /proc/meminfo
-        std::ifstream f("/proc/meminfo");
-        std::string k;
-        for (size_t v; f >> k >> v; std::getline(f, k)) if (k == key) return v << 10;
-        return 0;
-    }
+    const uint8_t* row_at(uint64_t r) const { return r < kept_rows.load(std::memory_order_acquire) ? kept[r >> KLOG] + (r & ((1ull << KLOG) - 1)) * EGB : et->data + r * EGB; }
     void keep_table() {
         int fd = -1;
         size_t off = 0;
-        if (!eg->place(et->data, fd, off)) return;
-        setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 15);
-        const size_t spare = (size_t) env_i("HY41_SPARE_MIB", 4096) << 20, av = mem_of("MemAvailable:"), row = EDIM / 32 * 18;
-        const size_t want = std::min(et->nbytes, av > spare ? av - spare : 0) >> 20 << 20;
-        std::vector<uint8_t> b(1 << 20);
+        if (kept.empty() || !eg->place(et->data, fd, off)) return;
         const double t0 = now_s();
-        for (size_t at = 0; at < want; at += 64 << 20)
-            for (int k = 0; k < 2; ++k)
-                for (size_t i = at; i < std::min(want, at + (64 << 20)); i += b.size()) {
-                    while (keep == 1 && (at_work.load() > 0 || now_s() - work_end.load() < 0.5)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                    if (pread(fd, b.data(), b.size(), off + i) <= 0) return;
+        try {
+            for (uint64_t r = 0, n; r < EG_OFF[16]; r += n) {
+                while (keep == 1 && (at_work.load() > 0 || now_s() - work_end.load() < 0.5)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                n = std::min<uint64_t>(1 << 14, EG_OFF[16] - r);
+                const double t1 = now_s();
+                {
+                    std::lock_guard<std::recursive_mutex> g(spare_mu);
+                    if (leaving) return;
+                    rd(fd, kept[r >> KLOG] + (r & ((1ull << KLOG) - 1)) * EGB, n * EGB, off + r * EGB);
                 }
-        std::fprintf(stderr, "hy41: %.1f GiB of the Engram table in RAM (%.1f of its 4 layers) after %.0f s\n", want / 1073741824., want / (double) (EG_OFF[16] * row), now_s() - t0);
+                kept_rows.store(r + n, std::memory_order_release);
+                const double t2 = now_s();   // while a reply is written, an eighth of the time: at full speed its windows took half as long again (their rows are on the same disk)
+                if (keep == 1 && t2 - wrote.load() < 0.5) std::this_thread::sleep_for(std::chrono::duration<double>(std::min(0.2, 7 * (t2 - t1))));
+            }
+        } catch (const std::exception&) { return; }   // (the rest comes from the disk)
+        posix_fadvise(fd, off, EG_OFF[16] * EGB, POSIX_FADV_DONTNEED);   // (not in RAM twice)
+        std::fprintf(stderr, "hy41: the Engram table's first layer in RAM (%.1f GiB) after %.0f s\n", EG_OFF[16] * EGB / 1073741824., now_s() - t0);
+    }
+    void idle_start() {   // after loading
+        if (lim > 1 && keep == 2) keep_table();
+        if (lim < 2 || keep != 1) return;
+        std::vector<int> last;   // the nodes' last cores, where no expert is computed
+        for (Card& C : K) if (!a.virt && C.cpus.size() > 1) last.push_back(C.cpus.back());
+        std::thread([this, last] {
+            pin_to(last), setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 15), keep_table();
+            if (!then) return;
+            while (at_work.load() > 0 || now_s() - std::max(work_end.load(), wrote.load()) < 2) std::this_thread::sleep_for(std::chrono::milliseconds(100));   // (locking a GB of RAM holds up the cards)
+            std::lock_guard<std::recursive_mutex> g(spare_mu);
+            if (!leaving) then();
+        }).detach();
     }
 
     // ---------------------------------------------------------------- the context's rows
@@ -889,7 +944,7 @@ struct Engine {
         const int n = NPLE * wT * 4;
         for (int k; (k = er_at.fetch_add(1)) < n;) {
             const int e = k / (wT * 4), t = k / 4 % wT;
-            for (int c = k % 4 * 4; c < k % 4 * 4 + 4; ++c) row_nl(et->data + eg_row(e, &hist[2 + t], c) * (EDIM / 32 * 18), hrow + ((size_t) (e * TW + t) * ECOL + c) * EDIM);
+            for (int c = k % 4 * 4; c < k % 4 * 4 + 4; ++c) row_nl(row_at(eg_row(e, &hist[2 + t], c)), hrow + ((size_t) (e * TW + t) * ECOL + c) * EDIM);
             if (er_left[e].fetch_sub(1, std::memory_order_acq_rel) == 1) { __atomic_store_n(hef + e * 16, seq, __ATOMIC_RELEASE); if (er_all.fetch_sub(1) == 1) t_eg += now_s() - t_win; }
         }
     }
@@ -1447,7 +1502,6 @@ struct Engine {
     size_t lent_bytes(Card& C) { return chunk_size(C, lent) * HALF_EXP; }
     // tokens ids[0 .. T) at positions p0 ..; before: the two tokens before them (-1: none). next: the best token after each
     void window(const int* ids, int T, int p0, const int* before, int* next) {
-        const Working busy(*this);
         kv_need(std::min(a.ctx, p0 + T + DK));   // (the drafter writes up to DK rows behind them)
         ++seq, wT = T, wp = p0;
         const int abk = (int) (ab.i / 8 & 1);
@@ -1471,7 +1525,7 @@ struct Engine {
         });
         if (laps == 2) tl_read();
         if (ab.v && ab.i++ % 8 && ab.i > 64) ab.t[abk].push_back((float) ((now_s() - ab0) * 1e3));   // (the first behind a change is left out)
-        dlist = (p0 + T - 1) / KPOOL > TOPPOOL;
+        dlist = (p0 + T - 1) / KPOOL > TOPPOOL, wrote = now_s();
         for (int t = 0; t < T; ++t) next[t] = K[1].av[t] > K[0].av[t] ? K[1].am[t] + NVC : K[0].am[t];
     }
 };
@@ -1522,6 +1576,8 @@ static int serve_main(int argc, char** argv) {
     Serve& S = *new Serve(E, s.spec, s.lookup);
     S.eos = {120025};
     S.park_setup(s.cache_mib);
+    if (s.vision) E.then = [&S] { S.eyes.ready(); };
+    E.idle_start();
     const int rc = q4e::serve(S, s);
     // straight out: the protocol's reader may still wait in stdin with its lock, which exit() would wait for
     quit_with(rc);
@@ -1598,8 +1654,8 @@ static void one(Engine& E, const Args& a) {   // a run of the tests: tokens read
         const double t_read = now_s() - t0;
         more.reset();
         if (a.chunk) E.give_back(true);
-        if (a.chunk) std::printf("%d tokens in chunks of %d: %.3f s, %.1f tok/s; copies %.1f a token, processor %.3f s, waited %.3f s for Engram rows\n", nc, std::min(a.chunk, E.chunk_max), t_read, nc / t_read, (double) E.K[0].fills / nc, E.K[0].t_cpu, E.t_er);
-        E.t_er = 0;
+        if (a.chunk) std::printf("%d tokens in chunks of %d: %.3f s, %.1f tok/s; copies %.1f a token, processor %.3f s, waited %.3f %.3f %.3f %.3f s for Engram rows\n", nc, std::min(a.chunk, E.chunk_max), t_read, nc / t_read, (double) E.K[0].fills / nc, E.K[0].t_cpu, E.t_er[0], E.t_er[1], E.t_er[2], E.t_er[3]);
+        std::fill(E.t_er, E.t_er + NPLE, 0.);
         if (E.profile) { std::printf("ms a layer:"); for (int k = 0; k < 8; ++k) std::printf(" %s %.1f", E.PN[k], E.prof[k] * 1e3 / E.lim); std::printf("\n"); }
         if (a.chunk && E.x_pass) { std::printf("experts: %ld passes a layer, plan %.2f ms a layer, tiles of 128/64/32: %.1f/%.1f/%.1f a layer, %.1f %% full\n", E.x_pass / E.lim, E.plan_t * 1e3 / E.lim, 1. * E.x_place[0] / E.lim, 1. * E.x_place[1] / E.lim, 1. * E.x_place[2] / E.lim, 100. * E.x_pick / (128. * E.x_place[0] + 64. * E.x_place[1] + 32. * E.x_place[2])); E.x_pass = E.x_pick = 0, E.plan_t = 0, E.x_place[0] = E.x_place[1] = E.x_place[2] = 0; }
         if (E.profile > 1) { std::printf("others (ms a layer):"); for (auto& [n, t] : E.small_t) std::printf(" | %s %.1f", n.c_str(), t * 1e3 / E.lim), t = 0; std::printf("\n"); }
@@ -1733,7 +1789,7 @@ int main(int argc, char** argv) {
     try {
         Engine E(a);
         arm(E);
-        E.load(), E.ab_setup();
+        E.load(), E.ab_setup(), E.idle_start();
         if (a.repl.empty()) one(E, a);
         else {   // a line: the options of one run (as on the command line), "set NAME VALUE", "ab NAME A B" or "VIS PIXELS OUT"
             Eyes eyes{E};

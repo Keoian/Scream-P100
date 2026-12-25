@@ -138,6 +138,7 @@ struct CpuExperts::Work {
     Qx* hq = nullptr;
 };
 bool CpuExperts::supported() { return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl"); }
+std::vector<int> helper_cpus;
 void pin_to(const std::vector<int>& cpus) {
     if (cpus.empty()) return;
     cpu_set_t s;

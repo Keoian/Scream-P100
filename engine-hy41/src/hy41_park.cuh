@@ -31,7 +31,7 @@ inline void on_threads(size_t n, int nt, const std::function<void(size_t)>& f) {
         for (size_t i; (i = at++) < n;) f(i);
     };
     std::vector<std::thread> th;
-    for (int i = 1; i < nt && (size_t) i < n; ++i) th.emplace_back(run);
+    for (int i = 1; i < nt && (size_t) i < n; ++i) th.emplace_back([&] { pin_to(helper_cpus), run(); });
     run();
     for (auto& t : th) t.join();
 }

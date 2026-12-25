@@ -175,7 +175,7 @@ struct Vit {
         CK(cudaHostAlloc((void**) &ram, ram_n, cudaHostAllocPortable));
         std::atomic<size_t> at{0};
         std::vector<std::thread> th;
-        for (int i = 0; i < 8; ++i) th.emplace_back([&] { for (size_t j; (j = at.fetch_add(1)) < parts.size();) std::memcpy(ram + parts[j].second, parts[j].first->data, parts[j].first->nbytes); });
+        for (int i = 0; i < 8; ++i) th.emplace_back([&] { pin_to(helper_cpus); for (size_t j; (j = at.fetch_add(1)) < parts.size();) std::memcpy(ram + parts[j].second, parts[j].first->data, parts[j].first->nbytes); });
         for (auto& x : th) x.join();
         std::fprintf(stderr, "hy41: the picture encoder in RAM: %.2f GB in %.1f s\n", ram_n / 1e9, now_s() - t0);
     }

@@ -54,7 +54,7 @@ std::atomic<int> cr_at{0}, cn_at{0}, cr_left[NPLE];
 std::atomic<bool> cr_stop{false};
 int stage = env_i("HY41_STAGE", 24);     // groups of BX experts on their way at most (24 hold a layer's)
 int rows_ahead = env_i("HY41_ROWS_AHEAD", 1), cold = 0;   // cold (measuring): forget the Engram table's pages (2: and keep_table() again); once, at the next chunk 0
-double t_chunk = 0, t_er = 0;
+double t_chunk = 0, t_er[NPLE] = {};
 
 Span own(int c, int i) const { const Slice& s = sl[i]; return c ? Span{s.m, s.b, i * HS} : Span{s.a, s.m, i * HS}; }
 int chunk_max = 0;                              // tokens a chunk at most
@@ -208,14 +208,14 @@ void cr_part() {
     const int T = cT, n = NPLE * T;
     for (int k; (k = cr_at.fetch_add(1)) < n;) {
         const int e = k / T, t = k % T;
-        for (int c = 0; c < ECOL; ++c) std::memcpy(hraw + (((size_t) e * P_[0].TC + t) * ECOL + c) * 56, et->data + eg_row(e, &chist[2 + t], c) * (EDIM / 32 * 18), 54);
+        for (int c = 0; c < ECOL; ++c) std::memcpy(hraw + (((size_t) e * P_[0].TC + t) * ECOL + c) * 56, row_at(eg_row(e, &chist[2 + t], c)), EGB);
         cr_left[e].fetch_sub(1, std::memory_order_acq_rel);
     }
     // the next chunk's rows, from the disk into the page cache: a new text's rows are hardly ever there, and its layer 1 would wait for them
     const int m = (int) chist.size() - 2 - T;
     for (int k; (k = cn_at.fetch_add(1)) < NPLE * m && !cr_stop.load(std::memory_order_relaxed);) {
         const int e = k / m, t = T + k % m;
-        for (int c = 0; c < ECOL; ++c) { const volatile uint8_t* p = et->data + eg_row(e, &chist[2 + t], c) * (EDIM / 32 * 18); (void) p[0], (void) p[53]; }
+        for (int c = 0; c < ECOL; ++c) { const volatile uint8_t* p = row_at(eg_row(e, &chist[2 + t], c)); (void) p[0], (void) p[EGB - 1]; }
     }
 }
 std::vector<int> chist;                         // the two tokens before the chunk, the chunk, the tokens of the next one
@@ -761,7 +761,7 @@ void chunk_run(Card& C) {
         if (const int e = ple_index(il); e >= 0) {
             const double t = now_s();
             while (cr_left[e].load(std::memory_order_acquire) > 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
-            if (!C.c) t_er += now_s() - t;
+            if (!C.c) t_er[e] += now_s() - t;
         }
         if (!sp && p0) k_rows_cp<<<std::min(p0, SWA), 288, 0, C.s>>>((const uint32_t*) l.cache, RING, std::max(0, p0 - SWA), (uint32_t*) P.rw, 1 << 30, std::max(0, SWA - p0), KROW / 2);
         meet(C);
@@ -864,6 +864,7 @@ void keep_own(Card& C, int i, const float* p, int w, std::vector<float>& o) {   
 static constexpr int KEEP_SR = SWA + KPOOL;             // the rows of a copy: going on up to 3 tokens before its end still finds SWA of them
 std::vector<std::pair<int, uint8_t*>> keep_rows;       // the next chunk's: a position inside it (KPOOL or more behind its start), where its window layers' rows go
 void forget_rows() {
+    kept_rows = 0;
     const size_t at = (uintptr_t) et->data & 4095;
     madvise((void*) (et->data - at), et->nbytes + at, MADV_DONTNEED);
     if (const int fd = ::open(a.engram.c_str(), O_RDONLY); fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), ::close(fd);
@@ -886,7 +887,7 @@ int chunk(const int* ids, int T, int p0, const int* after = nullptr, int nafter 
     cr_at = cn_at = 0, cr_stop = false;
     for (auto& x : cr_left) x = T;
     std::vector<std::thread> rd;
-    if (lim > 1) for (int i = 0; i < env_i("HY41_CHUNK_READERS", 32); ++i) rd.emplace_back([this] { setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 10); cr_part(); });   // (behind the threads that feed the cards)
+    if (lim > 1) for (int i = 0; i < env_i("HY41_CHUNK_READERS", 32); ++i) rd.emplace_back([this] { pin_to(helper_cpus); setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), 10); cr_part(); });   // (behind the threads that feed the cards)
     par_for(T, 4, [&](int t) { emb_row(ids[t], p0 + t, hembp + (size_t) t * N); });
     crew([&](int i) { if (i < 2) chunk_run(K[i]); });
     cr_stop = true;

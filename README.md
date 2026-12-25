@@ -74,7 +74,7 @@ Each row ran the same kinds of test:
 
 | Engine | Model | ✍️ Writing | ✏️ Edits (Py / Md) | 📖 Reading | Context | RAM | Answers |
 |---|---|---:|---:|---:|---|---|---|
-| 🆕 **`hy41`**, our newest engine,<br>**new on GitHub**, 🧪 test build<br>`engine-hy41/` | [**Hy4.1 flash**](engine-hy41/README.md) · official INT4 (76 GB) + Engram (36 GB, on the SSD)<br>Tencent, **220B**, a 155B MoE | **47** ³<br>35 without drafts | 69 ³ | **779** ³<br>689 the first time it sees a text<br>745 on a 61k prompt<br>848 with `HY41_READ_POWER=150` | **512k** | 96 GB | KL 0.008-0.014 against a NumPy reference |
+| 🆕 **`hy41`**, our newest engine,<br>**new on GitHub**, 🧪 test build<br>`engine-hy41/` | [**Hy4.1 flash**](engine-hy41/README.md) · official INT4 (76 GB) + Engram (36 GB, on the SSD)<br>Tencent, **220B**, a 155B MoE | **47** ³<br>35 without drafts | 69 ³ | **779** ³<br>745 on a 61k prompt<br>848 with `HY41_READ_POWER=150` | **512k** | 96 GB | KL 0.008-0.014 against a NumPy reference |
 | **`q4e`**, our own engine,<br>**one chat or four at once**<br>`bash engine-q4e/build.sh` | [**Qwen4-35B-A3B**](docs/Q4E.md) · UD-Q4_K_XL<br>Alibaba, 35B MoE, 3B active<br>4 chats at once: **220 tok/s** in all ¹ | **153.0** ¹ | **300 / 312** ¹ | **2,067** ¹<br>2,406 with `Q4E_READ_POWER=185` | 768k | 64 GB | KL 0.001 against llama.cpp |
 | **`strata-split-2` · q35**<br>`MODEL=q35 bash build.sh` | [Qwen4-35B-A3B](docs/QWEN4-35B.md) · UD-Q4_K_XL<br>the split engine's build for it ⁴ | 151.5 | 272 / 281 | 1,718 | 768k | 64 GB | no lossy switch |
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ²<br>**99.3** on its own prompts | 170.6 / 167.6 | 796 ²<br>**1,031** on a 4k prompt | 256k / 512k | small: the model is in VRAM | exact |
@@ -112,8 +112,8 @@ bit for bit the one it gets alone) are from 8 Dec. Its first tokens match llama.
 ² Inkling 2 Mini's own numbers: 99.3 tok/s writing with the DFlash 2 drafter on its 56-prompt set (`run.sh`'s default,
 97.2 with DSpark) and 1,031 tok/s reading a 4k prompt. It also runs on one P100 at 49 tok/s, and 4-6 chats at once write
 136-166 tok/s in all. ([docs/INKLING2.md](docs/INKLING2.md))<br>
-³ On its own prompts at 125 W, not the shared tests above: writing code through its server, with the model's DFly drafter (maths 58, a web page 59, a file edit 69, prose 41), and a 16,384-token prompt read at once,
-its Engram rows in RAM (a text it sees for the first time waits for a part of them from the SSD: 689). With the opt-in `HY41_READ_POWER=150` it reads the same prompt at 848. 480,473 tokens is the longest conversation tried: 24 of 24 codes hidden in it were found. ([Hy4.1 flash](#-hy41-flash-an-engine-of-its-own-test-build))<br>
+³ On its own prompts at 125 W, not the shared tests above: writing code through its server, with the model's DFly drafter (maths 58, a web page 59, a file edit 69, prose 41), and a 16,384-token prompt read at once
+(761-789 when it has never seen the text). With the opt-in `HY41_READ_POWER=150` it reads the same prompt at 848. 480,473 tokens is the longest conversation tried: 24 of 24 codes hidden in it were found. ([Hy4.1 flash](#-hy41-flash-an-engine-of-its-own-test-build))<br>
 ⁴ `strata-split-2`'s build for Qwen4-35B-A3B at 125 W a card (7 Dec 2026, with the MTP update, one run); it writes 133 right
 after the long read (q4e 129-131). With its own batching four fresh answers at once wrote 197 tok/s and four edits 227 (6 Dec).
 Its first tokens match llama.cpp's to a median KL of 0.0013. `setup.sh --model qwen4_35b --engine split` sets it up
@@ -179,7 +179,7 @@ The engines come from these places:
   - V4.1 Flash, a 552B MoE in 1.8 bits a weight and the largest model here, writes 42 tok/s and reads long prompts at 1,125-1,294. It wants 244 GB of SSD, and no pictures either.
 - 🆕 **Hy4.1 flash** (🧪 test build) runs on `hy41`, our newest engine: Tencent's official INT4 as it is, no second quantization.
   - A 220B model: a 155B MoE whose experts wait in RAM, and a 63.5B Engram table on the SSD.
-  - It writes code at 47 tok/s and reads long prompts at 689-779 (848 with the opt-in 150 W while reading), at 125 W.
+  - It writes code at 47 tok/s and reads long prompts at 745-789 (848 with the opt-in 150 W while reading), at 125 W.
   - Up to 512k of context, thinking, tools and pictures. **96 GB of RAM** and a CPU with AVX-512.
 
 ## 🚀 Quick start
@@ -743,7 +743,7 @@ what is missing, and the Engram table on the SSD.
 |---|---:|
 | 📖 Reading 2,000 / 4,000 / 8,192 tokens | 579 / 743 / 771 |
 | 📖 Reading 16,384 / 61,200 tokens | **779** / 745 |
-| 📖 A text it sees for the first time, with a part of its Engram rows still on the SSD | 689 / 725 |
+| 📖 16,384 tokens of a text it has never seen, most of their Engram rows from the SSD | 761-789 |
 | 📖 The same with `HY41_READ_POWER=150` (opt-in) | **848** / 818 |
 | ✍️ Writing code / maths / prose, with the model's DFly drafter | **47 / 58 / 41** |
 | ✍️ The same without drafts | 35 / 39 / 38 |
@@ -830,6 +830,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 25 Dec 2026 | 🐧 **Hy4.1 flash reads a text it has never seen as fast as a known one**: 16,384 tokens at **761-789 tok/s** at the same 125 W (689 the day before). The quarter of the Engram table that a prompt needs first now waits in page-locked RAM; the rest comes from the SSD while the cards compute. After another model it starts in 188 s instead of 227, a conversation of 32,000 tokens is set aside in 0.2 s instead of 0.7, and a slow half minute no longer leaves the writing slower until the next start ([more](engine-hy41/README.md#what-was-tried-and-what-it-brought)) |
 | 24 Dec 2026 (late night) | 🖼️ **Hy4.1 flash sees pictures**: the model's own encoder runs on both cards, a 1600 × 900 picture takes **1.2 s** and is read like text; two pictures in a chat are compared, and a later turn reuses them. Text speeds are the same ([more](engine-hy41/README.md#how-it-works)). This page has new pictures for every engine |
 | 24 Dec 2026 (night) | 🆕 🐧 **Hy4.1 flash is new on GitHub**, on `hy41`, an engine of its own written in a day, as a **test build**: Tencent's new 220B model in its official INT4 on two P100 16 GB and 96 GB of RAM. It writes code at **47 tok/s** with the model's DFly drafter and reads 16,384 tokens at **779** at 125 W (848 with the opt-in 150 W while reading). 512k of context: 24 of 24 codes found in 480,473 tokens ([more](engine-hy41/README.md)). It replaces the Hy4 flash test build of November, whose branch is gone |
 | 24 Dec 2026 (morning) | 🌀 **Mistral 5 Nano keeps several conversations and sees pictures in two seconds.** A conversation that another one interrupts waits in RAM (8 GB by default) and goes on where it stopped: 224k tokens are back in **0.6 s** instead of a 165 s read, every reply the same to the last character. Pictures are encoded on the cards instead of the CPU: a 1,034-row picture in **1.9 s** (90 s before), without taking VRAM from the experts for longer than that ([more](engine-m5n/README.md#how-it-works)) |

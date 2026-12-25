@@ -106,6 +106,15 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **25 Dec 2026:** 🐧 **Hy4.1 flash reads a new text as fast as a known one.** A token takes 64 rows of 54 bytes from the Engram table on the SSD. The build of the day before read what fitted of
+  the table into the page cache (19 of 33 GiB), but there every row brings a page of 4 KiB: after 120,000 new tokens 9.6 GiB were left. Now only layer 1's quarter (8.3 GiB) is kept, the one a chunk
+  needs when it has hardly begun, in page-locked RAM. The rows of layers 11, 21 and 31 come from a SATA SSD while the cards compute. New texts at 125 W: 2,000 tokens in 3.4 to 3.5 s (4.0 to 4.2 before),
+  16,384 in 20.8 to 21.5 s (**761-789 tok/s**; 22.3 to 23.8 s before), 49,152 in 65.5 s, and by the engine's own clock no chunk waited for a row.
+  - The threads that fetch rows and copy conversations no longer share the one core that feeds card 0: a conversation of 32,000 tokens is set aside in 0.22 s instead of 0.72 and back in 0.08 instead of 0.15.
+  - Other models' files leave the page cache before the experts' RAM is taken: started after another model it loads in 188 s instead of 227, with every expert at its own card's processor.
+  - The rule that picks a draft window's length recovers from a disturbance. It had a time of its own for each length: timed during a slow half minute, the long windows looked too dear, were no longer taken
+    and so never timed again (a web page at 51 instead of 59 tok/s until the next start). Now a common pace takes most of what it sees, and a length that is not taken is slowly forgotten.
+  - The replies are as good as before: mean KL 0.0091 in windows of four and 0.0118 as one chunk against the NumPy reference, 190 and 188 of 200 best tokens the same ([guide](../engine-hy41/README.md)).
 - **24 Dec 2026 (late night):** 🖼️ **Hy4.1 flash sees pictures** (`src/hy41_vit.cuh`, `ref/hy41_vit_ref.py`). The model's own encoder runs on both cards in FP32, its weights in RAM (0.93 GB, from the first picture on)
   and the work in lent expert slots: 66 rows in 0.10 s, 1,428 rows (1600×900) in **1.2 s**, 4,160 rows (2048×2048, the largest) in 7.6 s. The rows are within 2e-6 of a NumPy version. Through the server a
   dense 1600×900 picture was described rightly with its headline and most of its numbers, two pictures were compared, and the second question about one took 4.6 s with 1,599 of 1,627 tokens reused.

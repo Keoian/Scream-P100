@@ -31,11 +31,10 @@ unequal DIMMs, one conversation, greedy.
 | 16,384 | 21.0 s | **779** | **848** |
 | 30,855 | 40.8 s | 755 | |
 | 61,200 | 82.1 s | 745 | 818 |
-| 16,384 of a text it sees for the first time | 23.8 s | 689 | |
-| 61,200 of a text it sees for the first time | 84.4 s | 725 | |
 
-A text's Engram rows come from the SSD once and usually stay in RAM after that. A new text finds about half of them in RAM from some 45 s after loading (`HY41_KEEP`); the rest
-costs it 3.2 s in 16,384 tokens on our SSD (32,000 random reads a second). An NVMe SSD should close that gap; we have none in the machine.
+A text it has never seen reads as fast (25 Dec): 2,000 new tokens in 3.4 to 3.5 s, 8,192 in 10.7, 16,384 in 20.8 to 21.5, 49,152 in 65.5. Their Engram rows come from a SATA SSD
+(33,000 to 35,000 random reads a second) while the cards compute. Only layer 1's are needed at once, so that quarter of the table waits in RAM (`HY41_KEEP`), read in the 20 s after
+loading, or more slowly beside a reply. A prompt before that waits for the disk: 16,384 new tokens then take 26 s.
 
 | Deep in a conversation | 100,194 tokens | 200,190 tokens ¹ | 480,473 tokens ¹ |
 |---|---:|---:|---:|
@@ -83,10 +82,11 @@ usual sampling fields. It has no password: `--host` opens it to a network, so do
 
 ## What it needs
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
-- **96 GB of RAM.** 77 GB of it is page-locked for the experts. What is spare after that holds a part of the Engram table (below). The first picture
-  takes 0.93 GB more, for the encoder.
+- **96 GB of RAM.** 77 GB of it is page-locked for the experts, and 8.9 GB for a quarter of the Engram table (below) if 4 GB stay free then. The picture encoder takes
+  0.93 GB more.
 - **A CPU with AVX-512** (F, BW, DQ, VL; no VNNI needed). The engine does not start without it. One processor or two: with two, each card's half of the experts
-  (38 GB) belongs in the memory of that card's own processor. The engine clears its own files out of the page cache for it, and says when other ones are in the way.
+  (38 GB) belongs in the memory of that card's own processor. The engine clears its own files out of the page cache for it, and those of other
+  models beside its folder (they stay there after such a model ran), and says when others are in the way.
 - Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), Python 3 with `jinja2` and `tokenizers` (`numpy` and `pillow` for pictures), 125 GB of disk. An SSD: a new text reads
   64 short rows a token from the Engram table.
 
@@ -108,7 +108,7 @@ conversation grows.
 | `HY41_ENGRAM` | the one `.gguf` file beside the weights | the Engram table |
 | `HY41_SPEC` / `HY41_LOOKUP` | 7 / 7 | drafts a window at most from the model's drafter; from the conversation itself (0: none) |
 | `HY41_READ_POWER` | off | `150`: the cards' power limit is 150 W while a prompt of 4,096 or more tokens is read, and what it was before right after. Needs password-less `sudo nvidia-smi -pl`, which sets every card in the machine: with a third one, name yours, `HY41_READ_POWER_CMD="sudo -n nvidia-smi -i 0,1 -pl"` |
-| `HY41_KEEP` / `HY41_SPARE_MIB` | 1 / 4096 | after loading, spare RAM takes a part of the Engram table, but this much stays free (0: no) |
+| `HY41_KEEP` / `HY41_SPARE_MIB` | 1 / 4096 | layer 1's quarter of the Engram table goes into RAM after loading, 8.9 GB, if this much stays free (0: no) |
 | `HY41_PARK_MIB` | 4096 | RAM for conversations that another one interrupted (14.6 KB a token; 0: none) |
 | `HY41_CHUNK` / `HY41_CHUNK_MIN` | 16384 / 48 | a prompt's chunks; shorter reads go in windows of up to 8 |
 | `HY41_STAGE` / `HY41_LEAD` | 24 / 256 | while reading: 16-packs of experts on their way at most; up to 2,048 tokens one leaves before the picks are known for every so many tokens (0: none) |
@@ -137,9 +137,10 @@ The engine never touches a power limit unless `HY41_READ_POWER` is set.
   first one that is missing goes ahead over PCIe, up to 9 more are read into the processors' caches.
 - **Hybrid attention.** 30 layers see the last 512 positions. The other 12 look for the best 512 groups of 4 in the whole conversation, with an index that is
   searched on the cards; only their rows grow with it, 14.6 KB a token on each card.
-- **Engram.** At four layers 64 short rows a token, picked by hashes of the last two and three tokens, are mixed in from a table of 660 million. It stays on the SSD. After loading, the
-  engine reads as much of it into spare RAM as fits (19 of 33 GiB here, 45 s in the background), and a prompt's rows are fetched a chunk ahead.
-- **Pictures** go through the model's own encoder (27 blocks, FP32) on both cards: each takes half of a picture's rows, the weights wait in page-locked RAM from the first picture on
+- **Engram.** At four layers 64 short rows a token, picked by hashes of the last two and three tokens, are mixed in from a table of 660 million. It stays on the SSD, but
+  layer 1's quarter (8.3 GiB) goes into page-locked RAM after loading: a chunk needs those rows when it has hardly begun. The other layers' come while the cards compute, the next
+  chunk's ahead of it.
+- **Pictures** go through the model's own encoder (27 blocks, FP32) on both cards: each takes half of a picture's rows, the weights wait in page-locked RAM
   and cross PCIe a block at a time, and the buffers are lent expert slots. A 1600 x 900 picture is 1,428 tokens and takes 1.2 s, the largest (2,048 x 2,048, 4,160 tokens) 7.6 s;
   the server's `--image-max-tokens` makes them smaller. The last 24 pictures are kept, so a later turn encodes nothing again. The encoder's rows are within 2e-6 of a plain
   [NumPy version](ref/hy41_vit_ref.py). A prompt of 109 tokens, 66 of them a picture, is at a mean KL of 0.03 to 0.05 from the NumPy model where it is text and 0.11 to 0.15 in the picture:
@@ -150,8 +151,8 @@ The engine never touches a power limit unless `HY41_READ_POWER` is set.
   tokens only some leave that early: once the picks are known, the processors compute the experts with the fewest, and the others follow, the most picked first.
 - **Window layers in a long chunk** see nearly the same 512 positions token after token. So every position's keys and values are made once a head, and 128
   tokens x 640 positions of a head are two plain matrix products with the softmax between them.
-- **Drafts** come from DFly 2.1, the model's own drafter (in the same files), or from the conversation itself, up to 7 a window; how many depends on how sure the drafter was. The model checks each
-  one, so they change the speed, not the reply.
+- **Drafts** come from DFly 2.1, the model's own drafter (in the same files), or from the conversation itself, up to 7 a window; how many depends on how sure the drafter was
+  and on what windows of each length take, which the engine times as it writes. The model checks each one, so they change the speed, not the reply.
 - **Other conversations wait in RAM** and go on where they stopped. One reply is written at a time.
 
 ## What was tried, and what it brought
@@ -164,7 +165,10 @@ The engine never touches a power limit unless `HY41_READ_POWER` is set.
 | The window layers' keys and values per head | reading +5 % |
 | Room for all of a layer's copies at once in shorter chunks, and their order (above) | 2,000 tokens 4.5 -> 3.5 s, 4,000 6.6 -> 5.4 s |
 | The engine's own files out of the page cache before it takes the experts' RAM: after a download they had pushed a third of card 1's experts to the other processor | code 42 -> 47 tok/s in such a start |
-| A part of the Engram table in spare RAM | a new text of 16,384 tokens: 630 -> 690-736 tok/s |
+| Layer 1's quarter of the Engram table in page-locked RAM. In the page cache, where it was at first, half of it was gone after 120,000 new tokens: each row of 54 bytes brings a page of 4 KiB | a new text of 16,384 tokens: 630 -> 761-789 tok/s (718-734 in the page cache), as fast as a known one |
+| The threads that fetch rows and copy conversations, away from the one core that feeds card 0 | 2,000 new tokens 4.0-4.2 -> 3.6 s; a conversation of 32,000 tokens set aside in 0.22 s instead of 0.72 |
+| Other models' files out of the page cache too, before it takes the experts' RAM | started after another model: 227 -> 188 s |
+| The cost of a draft window as a common pace and a shape, not a time for each length: after one slow half minute the long windows stayed "too dear" and were never timed again | after such a start a web page 51 -> 57-59 tok/s, a file edit 54-63 -> 67-69 |
 | FP16 pairs in windows of two to eight tokens | four tokens: 75.0 -> 67.4 ms |
 | A layer's small steps in one launch | a token -4 to 5 % |
 | BF16 matrices in 12 bits, with kernels of their own | a token 30.3 -> 27.8 ms, four tokens 64.3 -> 59.0 ms, and room for more experts |

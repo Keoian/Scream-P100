@@ -13,19 +13,22 @@
 namespace hy41 {
 // Which drafts are worth a wider window (engine-m5n's and engine-ds4's policy with a drafter that gives a whole block at once): a window of k
 // tokens costs c[k] ms, the block cd ms; a draft of the drafter stands as often as those it was as sure of have stood, one of the conversation as
-// often as those after as long a match. Taken is what gives the most tokens a ms. A drafter that does not pay rests, and is tried again later
+// often as those after as long a match. Taken is what gives the most tokens a ms. A drafter that does not pay rests, and is tried again later.
+// c[k] = pace x shape[k]: what slows one window (another program, the table being filled) slows all of them, so mostly the pace learns from it. With a
+// time of its own for each length, one slow half minute left the long windows dear for good: no longer taken, they were never timed again
 struct Drafts {
     Engine& E;
     int nd, lookup;
     static constexpr int PB = 10;
-    double c[TW + 1], cd = 7;
+    double c[TW + 1], shape[TW + 1], pace = 1, cd = 7;
+    static double usual(int k) { return 25 + 9.0 * (k - 1); }   // ms, two P100 at 125 W and two Xeon Bronze 3106
     double hit[17], all[17], ph[PB], pa[PB];
     double gain = 1;   // what the drafter's rounds gave against windows of one token, lately
     size_t rest = 0;   // it rests until the conversation is so long
     int nap = 32;
     long n_lk = 0, a_lk = 0, n_dr = 0, a_dr = 0, rounds = 0, wn[TW + 1] = {}, tried[PB] = {}, stood[PB] = {};
     Drafts(Engine& e, int n, int l) : E(e), nd(e.drafts ? std::min(n, DK) : 0), lookup(l) {
-        for (int i = 0; i <= TW; ++i) c[i] = 38 + 9.0 * (i - 1);
+        for (int i = 0; i <= TW; ++i) c[i] = shape[i] = usual(i);
         for (int i = 0; i < 17; ++i) all[i] = 8, hit[i] = 8 * (i < 3 ? 0.25 : i < 5 ? 0.45 : i < 8 ? 0.65 : i < 12 ? 0.8 : 0.92);
         for (int i = 0; i < PB; ++i) pa[i] = 8, ph[i] = 8 * (i + 0.5) / PB;
     }
@@ -89,9 +92,12 @@ private:
         if (!(T > 0 && ctx.size() > at && ctx.size() <= at + last.size() + 1)) return;
         const double dt = now_s() * 1e3 - t0;
         if (dt > 0.2 * c[T] && dt < 5 * c[T]) {
-            c[T] += 0.05 * (dt - c[T]);
-            for (int i = T + 1; i <= TW; ++i) c[i] = std::max(c[i], c[i - 1]);   // (a wider window never costs less)
-            for (int i = T - 1; i > 0; --i) c[i] = std::min(c[i], c[i + 1]);
+            pace *= 1 + 0.05 * (dt / c[T] - 1);
+            shape[T] *= 1 + 0.02 * (dt / (pace * shape[T]) - 1);
+            for (int i = 1; i <= TW; ++i) if (i != T) shape[i] += 0.001 * (usual(i) - shape[i]);   // (a length that is not taken is forgotten slowly, and so tried again)
+            for (int i = T + 1; i <= TW; ++i) shape[i] = std::max(shape[i], shape[i - 1]);   // (a wider window never costs less)
+            for (int i = T - 1; i > 0; --i) shape[i] = std::min(shape[i], shape[i + 1]);
+            for (int i = 1; i <= TW; ++i) c[i] = pace * shape[i];
         }
         const int a = (int) (ctx.size() - at) - 1;
         for (int i = 0; i < (int) last.size() && i <= a; ++i) {
@@ -107,11 +113,21 @@ private:
 struct Eyes {   // the picture encoder on the cards
     Engine& E;
     std::unique_ptr<vit::Vit> vis;
+    std::mutex mu;
+    void ready() {   // its weights into RAM before the first picture (Engine::then)
+        std::lock_guard<std::mutex> g(mu);
+        if (!E.chunk_max || E.a.virt || cudaSetDevice(E.K[0].dev) != cudaSuccess) return;
+        try {
+            if (!vis) vis.reset(new vit::Vit(E.M));
+            if (E.meminfo("MemAvailable:") - E.meminfo("CmaFree:") > vis->ram_n / 1e9 + 2) vis->load();
+        } catch (const std::exception&) { vis.reset(); }   // (the first picture says why)
+    }
     // VIS PIXELS<tab>OUT (paths): PIXELS is int32 'SVP1', gx, gy patches, 16; then gy * 16 rows of gx * 16 pixels, 3 normalized floats each. The rows go
     // to OUT as the record GENI reads (nx = gx / 2 + 1: each row of the grid ends in a newline). The answer: VIS <rows> <ms>, or ERR <why> with nothing changed
     std::string command(const std::string& line) {
         if (line.compare(0, 4, "VIS ") != 0) return "";
         const double t0 = now_s();
+        const std::lock_guard<std::mutex> g(mu);
         std::vector<float> pix, rows;
         std::string out;
         int gx = 0, gy = 0, nx = 0, ny = 0;

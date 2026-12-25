@@ -61,6 +61,9 @@ private:
     void launch(const CpuJob* jobs, int n);
 };
 void pin_to(const std::vector<int>& cpus);
+// For threads that help for a while: the cards' cores but the launchers' (empty: any). A new thread may run where the one that makes it may, and for the
+// main thread that is card 0's launcher's core alone
+extern std::vector<int> helper_cpus;
 int least(const float* v, int n);   // where the smallest of v is (n a multiple of 16; -1: n = 0)
 constexpr int NOT_YET = 0x7fc0dead;   // a number (a NaN) no card stores
 // the k (up to 32) largest of sigmoid(logit) + bias, the largest first; the n logits (a multiple of 8, on a cache line) go back to NOT_YET. false: some are
