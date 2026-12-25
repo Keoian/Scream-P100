@@ -323,6 +323,10 @@ kernels read `iq3xxs_grid` (rows 512-767 of the same table) instead of `iq3s_gri
 unchanged, and a model may mix both in one layer. The IQ3_S / IQ4_XS down experts use the generic down kernels. 64k of context
 fits on 2x12 GB (`--max-context 65536`; 32k with UD-Q3_K_XL).
 
+Not measured: UD-Q2_K_XL's quality against llama.cpp (no KL run yet). What has been checked is the repack, which reproduces ggml's
+IQ3_XXS decoder exactly on 20,000 random superblocks (PR #90 review), and that UD-Q3_K_XL is unchanged: byte-identical replies
+before and after on three prompts, within 1.3 % in time.
+
 The room it frees goes to the K/V cache on the cards: at load 5.81 GB stay free a card (UD-Q4_K_XL: 3.01 GB), and slot 0 keeps
 270,532 positions on the cards instead of 21,792, so a long conversation reads less from host memory. Measured in one window
 (12 Dec 2026, 125 W a card, the four-chat config, both weights):
