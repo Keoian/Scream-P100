@@ -10,7 +10,7 @@ Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano
 > ⚠️ **Test build, measured on one machine only.** Nobody else has run it yet. Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
-![DeepSeek V4 Flash on two Tesla P100: 974 tok/s reading, 50 tok/s writing](../docs/ds4-1223.jpg)
+![DeepSeek V4 Flash 284B on two Tesla P100: 50 tok/s writing, 974 reading 16k tokens, 97 GB of weights, the CPU as a third processor](../docs/ds4-1225.jpg)
 
 ## Speed of V4 Flash (23 Dec 2026)
 Two P100 16 GB at 175 W (PCIe x16, card to card), i9-10900X, 147 GB of RAM in unequal DIMMs, one conversation, greedy.
@@ -41,7 +41,7 @@ Short prompts are bound by the experts they miss, not by arithmetic: a new subje
 llama.cpp's CPU path rounds activations to 8 bits itself, so part of this is its own. The noise of a mean -log p is 0.004 for the long text and 0.011 for the short one.
 
 ## DeepSeek V4.1 Flash
-![DeepSeek V4.1 Flash on two Tesla P100: 1,278 tok/s reading, 42 tok/s writing](../docs/ds41-1223.jpg)
+![DeepSeek V4.1 Flash 552B on two Tesla P100: 42 tok/s writing, 1,278 reading 16k new tokens, a 111 GB table on the SSD](../docs/ds41-1225.jpg)
 
 Nearly twice the parameters of V4 Flash, and it reads long prompts faster: its experts take 1.8 bits a weight instead of 2.6, and its last layers skip
 most of a prompt. The same two cards at 175 W, the same PC, one conversation, greedy; the model and the Engram table on a SATA SSD.

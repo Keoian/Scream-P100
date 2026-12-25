@@ -230,8 +230,9 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
 - **Tokenizer:** engine-m5n's `m5n_tok` (llama.cpp's tokenizer).
 - **Power:** the cards' limits stay as you set them. `MG_READ_POWER=185:1024` (opt-in) raises them to 185 W while a read of
   1024+ tokens runs (needs password-less `sudo -n nvidia-smi -pl`).
-- `make_mg_server.py` shows how `mg_server.py` was made from engine-m5n's `m5n_server.py`: the template, the reply's parser and
-  the defaults change; the rest is the same.
+- `make_mg_server.py` shows how `mg_server.py` was made from engine-m5n's `m5n_server.py` of commit `20cfdb11`: the template, the reply's
+  parser and the defaults change; the rest is the same. `m5n_server.py` has gone its own way since then and the script no longer runs on
+  it, so change `mg_server.py` directly.
 
 ```
 serve/run_server.sh --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --drafter dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
@@ -343,5 +344,5 @@ Other switches:
 - `k_gemm` and the Q4_K f16 decoder come from engine-q4e (`q4e_pf.cuh`), as does the serving protocol (`q4e_serve.*`).
 - The drafter is Meta's DFlash 2; its math follows llama.cpp's `dflash.cpp` and `dflash2.cpp`, and its attention and top-16 come from our
   engine-inkling2.
-- The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from the Hy4 / q4e engines.
+- The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from engine-q4e.
 - Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd.

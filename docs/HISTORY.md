@@ -2,7 +2,9 @@
 
 This is the story of `strata-split-2`, our P100 port of Strata's split engine. The engines we wrote from scratch have their
 own: `q4e` for Qwen4-35B-A3B and several conversations at once in [Q4E.md](Q4E.md), `ink2` for Inkling 2 Mini in
-[INKLING2.md](INKLING2.md).
+[INKLING2.md](INKLING2.md), `mg` for Muse Glimmer 1.5 in [engine-mg](../engine-mg/README.md), `m5n` for Mistral 5 Nano in
+[engine-m5n](../engine-m5n/README.md), `ds4` for DeepSeek V4 Flash and V4.1 Flash in [engine-ds4](../engine-ds4/README.md) and `hy41` for
+Hy4.1 flash in [engine-hy41](../engine-hy41/README.md).
 
 Strata's all-cards split engine (from sFNX) is written for Ampere and newer NVIDIA cards and for AMD RDNA. It does not
 build for sm_60: the Tesla P100 has no `dp4a`, no `__nanosleep`, no tensor cores, and its FP16 is fast only through
@@ -104,6 +106,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **24 Dec 2026 (late night):** 🖼️ **Hy4.1 flash sees pictures** (`src/hy41_vit.cuh`, `ref/hy41_vit_ref.py`). The model's own encoder runs on both cards in FP32, its weights in RAM (0.93 GB, from the first picture on)
+  and the work in lent expert slots: 66 rows in 0.10 s, 1,428 rows (1600×900) in **1.2 s**, 4,160 rows (2048×2048, the largest) in 7.6 s. The rows are within 2e-6 of a NumPy version. Through the server a
+  dense 1600×900 picture was described rightly with its headline and most of its numbers, two pictures were compared, and the second question about one took 4.6 s with 1,599 of 1,627 tokens reused.
+  A broken picture or a plain URL gets a clear error. Text is read and written at the speeds of the build before.
+- **23 Dec 2026:** 🐋 **DeepSeek V4 Flash and V4.1 Flash on `ds4`, an engine of its own** (test builds, on another machine: two P100 at 175 W, an i9-10900X, 147 GB of RAM). V4 Flash, 284B in 97 GB: 50 tok/s writing with
+  the model's draft head, 974 reading 16,384 tokens, the CPU computing a third of a long prompt's experts. V4.1 Flash, 552B in 121 GB with a 111 GB table on the SSD: 42 and 1,278
+  ([guide](../engine-ds4/README.md)).
 - **23 Dec 2026 (evening):** 🖼️ **Muse Glimmer 1.5 reads pictures** (Neon-Pumpkin, #85). `mg_vis` runs llama.cpp's mtmd with the model's
   mmproj, and the engine reads the rows like text (`GENI`, as `m5n` does).
   - **Our check** (two P100 at 125 W, the drafter on, the encoder on 14 CPU threads): 672×448 is 384 rows in 36.9 s, 1600×900 is 1,008 rows
@@ -113,6 +122,24 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
     overflows in FP16 on Pascal, and llama.cpp's BF16 accumulation alone does not cure it there (median cosine 0.90 against the CPU's rows,
     0.999 with cuBLAS in F32).
   - It needs llama.cpp `b4db4ebf8` or newer.
+- **24 Dec 2026 (night):** 🐧 **Hy4.1 flash on `hy41`, an engine of its own, written in a day** (test build, one machine). Tencent's official INT4 as it is: 42 layers of
+  512 experts, half of every expert on each card, 27 % of the halves in VRAM, the others computed by the two processors (8-bit inputs, AVX-512) or copied over PCIe. At 125 W its server read a
+  document of 31,895 tokens at 518 tok/s and wrote code at 34 at noon, 709 and 47 at night. A prompt of 16,384 tokens reads at **779** (689 the first time: the Engram rows come from the SSD), code is written at **47** (maths 58, prose 41, without drafts 35, 39 and 38). The largest steps: chunks of 16,384 tokens (+13 %), two streams a card
+  (+5.5 %), tiles of 8 x 8 sums (+6 % in two steps), keys and values per head in the window layers (reading +5 %), BF16 matrices in 12 bits with their own kernels (a token -8 %), FP16 pairs in draft windows (-10 %).
+  `HY41_READ_POWER=150` (opt-in) reads at 848. 512k of context: 24 of 24 codes found in 480,473 tokens, prose after them at 29 tok/s. Against a NumPy reference the mean KL is 0.008 to 0.014
+  ([guide](../engine-hy41/README.md)). It replaces the Hy4 flash test build of 21 Nov.
+- **24 Dec 2026 (morning):** 🌀 **Mistral 5 Nano: conversations that wait in RAM, and pictures on the cards.** At 125 W.
+    - **Conversations** (`M5N_PARK_MIB`, `src/m5n_park.cuh`): a prompt of another conversation no longer throws the present one away. Its K/V rows, indexer keys and snapshots go to RAM (10 KB a token, 8 GB by
+      default) and come back with its next turn: 10k tokens in 0.05 s, 26k in 0.1, 224k in 0.6 s, which were reads of 7, 17 and 165 s. Three conversations in turns, a branch and short questions in between: all 11 replies the
+      same to the last character as one after the other.
+    - **Pictures** (`src/m5n_vit.cuh`): the model's encoder runs on the two cards, FP32, its weights in RAM and the work in borrowed expert slots. 431 rows 26 -> **0.7 s**, 1,034 rows 88 -> **1.9 s**. The rows are closer to the F32
+      encoder's than the CPU path's (0.08 % off against 2 %); on 23 questions about three pictures the answers were right 23 times, with the CPU's rows 23. `--vis-on cpu`: as before.
+- **24 Dec 2026:** 🌀 **Mistral 5 Nano: writing no longer collapses in a long conversation, and 1M of context.** Three changes on the writing path, all with the same bits: past 128k the K/V rows live in
+  page-locked RAM with a ring cache of 32,768 rows a block on each card (`M5N_KVRAM`: 46 % of the experts in VRAM at 734k instead of 22 %); each card searches half of the positions (`M5N_IDXS`); the attention's
+  small kernels were rewritten (`M5N_ATT3`, `src/m5n_att.cuh`), which helps every conversation past 2,048 tokens.
+    - Three replies in a row from the same saved conversation, 125 W, the build before and this one: 82 -> **91 tok/s** after 223,936 tokens, 70 -> **85** after 465,811, 52 -> **79** after 733,780; every text the same.
+    - 14 short tasks: 105 -> **109 tok/s** (three runs of the new build, four of the old), every token the same. Five turns after 29,127 tokens: the same text, 95 -> 99 tok/s.
+    - `-c 1m`: a 1,037,421-token document read in 19.6 min (883 tok/s), both hidden facts found, then 75 tok/s. It takes 8.6 GB of RAM on top of the experts' 48. Reading a long document costs about 1 % more time than with the rows on the cards.
 - **23 Dec 2026 (night):** 🌀 **Mistral 5 Nano: up to 768k of context, and only a long conversation pays for it.** The K/V rows and indexer keys (10 KB a position on each card) used to be set aside at
   load for the whole `-c`. Now their addresses lie inside the expert slots, and a slot gives up its experts only when the conversation reaches the rows under it; the warm experts among them move to slots
   that held cold ones (1,089 halves in 25 ms before a 224k document), and a shorter conversation gives the slots back. The kernels do not change.
@@ -731,14 +758,9 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
   and 987 (lossy). It pins 19.6 GiB of RAM, at most 22.5 GiB with the engine's own memory. There is no Q4 file of the
   Coder on Hugging Face; the mask over Unsloth's file picks the same experts ([details](GUIDE.md#32-gb-of-ram)).
   Nothing to rebuild if your `build-32g/` is from 19 Nov's evening release or later.
-- **21 Nov 2026 (morning):** the Hy4 flash test build reads faster: 337 tok/s instead of 294 on a 14,302-token prompt, and
-  **442 tok/s** with f16 sums (`HY4_PF_F16=7`, off by default; on our test sets within one question of the first build). The sparse
-  attention in one pass straight from the cache, expert kernels that skip empty token columns (the same bits), and f16 sums
-  for the dense matrices, the experts and the window attention ([branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md)).
-- **21 Nov 2026:** ⚠️ a **test build for Tencent Hy4 flash** on branch [`hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md):
-  an engine of its own for Hy4's Engram tables, sparse attention and latent experts, on the same two P100. Xylolabs's
-  IQ3_XXS, 64k context, 96 GB of RAM: 27.0 tok/s fresh writing, 28-35 edits, 294 tok/s reading. Measured on
-  our machine only.
+- **21 Nov 2026:** ⚠️ a test build for Tencent's Hy4 flash, on a branch of its own: Xylolabs's IQ3_XXS, 64k context, 27.0 tok/s fresh
+  writing, 28-35 edits, 294 tok/s reading, later that day 337, or 442 with f16 sums. Replaced on 24 Dec 2026 by `engine-hy41/` for Hy4.1 flash; the
+  branch is gone.
 - **20 Nov 2026:** ⚠️ a **test build for two Tesla M40 24 GB** (Maxwell) on branch [`m40-2x`](https://github.com/Megla123/Scream-P100/blob/m40-2x/docs/M40.md):
   the engine we ran on our second server until we sold it. ISTA-DASLab's IQ3_XXS, 256k context, 32 GB of RAM: 45.7 tok/s
   fresh writing, 62.9 / 66.7 edits, 420 tok/s reading 38.9k tokens. Measured on that one machine only.
