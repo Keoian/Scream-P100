@@ -106,6 +106,10 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **25 Dec 2026:** 🐋 **engine-ds4 on processors without AVX-512 VNNI.** `build.sh` compiled the CPU's experts for AVX-512 everywhere, so on an older Xeon V4.1 Flash ended with SIGILL before `main()`
+  (dexmac221, [#93](https://github.com/Megla123/Scream-P100/issues/93)). Now it looks at the processor: with AVX-512 VNNI the build is the one of before, without it the CPU's code is left out and the cards compute
+  every expert. A build like that used to give the CPU's share to plain test code: on a small random model it wrote 11 tok/s instead of 62. And a program built for AVX-512
+  says so on a processor without it. The logits are those of the build before with `DS4_CPU_THREADS=0`, to the bit.
 - **25 Dec 2026:** 🐧 **Hy4.1 flash reads a new text as fast as a known one.** A token takes 64 rows of 54 bytes from the Engram table on the SSD. The build of the day before read what fitted of
   the table into the page cache (19 of 33 GiB), but there every row brings a page of 4 KiB: after 120,000 new tokens 9.6 GiB were left. Now only layer 1's quarter (8.3 GiB) is kept, the one a chunk
   needs when it has hardly begun, in page-locked RAM. The rows of layers 11, 21 and 31 come from a SATA SSD while the cards compute. New texts at 125 W: 2,000 tokens in 3.4 to 3.5 s (4.0 to 4.2 before),

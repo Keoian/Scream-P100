@@ -7,7 +7,7 @@ Our own CUDA engine for two DeepSeek models on two 16 GB P100s, with the experts
 
 Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us.
 
-> ⚠️ **Test build, measured on one machine only.** Nobody else has run it yet. Reports are welcome in the
+> ⚠️ **Test build.** We measured it on one machine; one more has run V4.1 Flash since, [without a P100](#other-machines). Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
 ![DeepSeek V4 Flash 284B on two Tesla P100: 50 tok/s writing, 974 reading 16k tokens, 97 GB of weights, the CPU as a third processor](../docs/ds4-1225.jpg)
@@ -87,7 +87,7 @@ took between 22.5 s (1,374 tok/s) and 27.4 s on the same day, 16,384 between 12.
 - **A reply is not repeatable to the bit** while the CPU computes experts: who takes a missing one, a card or the CPU, depends on who is free first, and their
   roundings differ. Of 24 greedy tokens the test's repeats kept 14 to 24. With `DS4_CPU_THREADS=0` all repeats were identical, at a lower speed.
 
-**What it needs:** about 115 GB of page-locked RAM for the experts, so **128 GB is the minimum** (measured with 147 GB; nobody has tried 128 yet), 232 GB of
+**What it needs:** about 115 GB of page-locked RAM for the experts, so **128 GB is the minimum** (measured with 147 GB; [with 128 GB](#other-machines) it runs when little else does), 232 GB of
 disk (244 with the drafter's files), and the CPU as above. Loading takes about 5 minutes from a SATA SSD.
 
 ```bash
@@ -139,13 +139,25 @@ The server sees from the file which model it is, and speaks its template and its
 - **128 GB of RAM.** 93 GB of it is page-locked for the experts, so 96 GB is not enough. The engine
   checks this first and stops with a message.
 - Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), cmake, Python 3 with `jinja2`, 101 GB of disk.
-- **A CPU with AVX-512 and VNNI** for the CPU's share. On an older one the engine leaves everything to the cards: the same quality, but slower, and
-  not timed with this version (an early build wrote 19 tok/s without the CPU).
+- **A CPU with AVX-512 and VNNI** for the CPU's share. Without them the engine leaves everything to the cards: the same quality, but slower
+  (an early build wrote 19 tok/s that way on two P100). `build.sh` looks at the processor it runs on and leaves the CPU's code out if it cannot run there; to build for another
+  machine, `VNNI=1` or `VNNI=0` says which it is.
+
+### Other machines
+We have run the real models on two P100 only. One report from another machine, V4.1 Flash on two different cards:
+
+- **RTX 4070 12 GB + RTX 3060 12 GB** (dexmac221, [#93](https://github.com/Megla123/Scream-P100/issues/93)): `MODEL=v41 ARCH=sm_86 bash build.sh`, no source changes. A Xeon E5-2673 v3 (AVX2, no AVX-512, so the
+  cards compute every expert), 128 GB of DDR3, PCIe 3.0 x16 without P2P. With `DS4_RAM_PROBE=0 DS4_LOAD_THREADS=1 DS4_ENGRAM_READERS=8`, 64k of context and chunks of 4,096 it
+  page-locked 115 GB and kept 10.9 % of the experts in VRAM: **28.1 tok/s** writing (median of five replies of 250 tokens), 26.9 after a prompt of 3,829 tokens. That prompt was read
+  at **423 tok/s** with DSpark loaded. On 12 GB cards the drafter did not pay: it takes slots from the experts (8.6 % left), and writing fell to 25.9. The logits were not compared with
+  llama.cpp's there.
+
+Until 25 Dec the CPU's files were always compiled for AVX-512: on this Xeon the program ended with SIGILL before its first line.
 
 ## Try it
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100/engine-ds4
-ARCH=sm_60 bash build.sh                                   # the engine: ./ds4 (nvcc on the PATH)
+ARCH=sm_60 bash build.sh                                   # the engine: ./ds4 (nvcc on the PATH; build it on the machine that runs it)
 
 # the tokenizer, with llama.cpp as a library (tested with commit 18e1bd7, 20 Dec 2026; no CUDA needed)
 git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp && L=~/llama.cpp
@@ -260,7 +272,7 @@ instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 token
 
 ## Not there yet
 - One conversation at a time. Another chat in between throws the first one's state out, and it is read again.
-- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run. No other cards than the P100 on the real models.
+- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run, V4 on two P100 only.
 - Right after a long prompt writing starts ~10 % slower: its buffers took the place of 1,300 experts, which come back as they are used.
 
 ## Tests

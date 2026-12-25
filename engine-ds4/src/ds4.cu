@@ -1125,6 +1125,7 @@ struct Engine {
         // the CPU's share of the misses
         const int hw = (int) std::thread::hardware_concurrency(), nt = env_i("DS4_CPU_THREADS", std::max(0, hw / 2 - 1));
         if (nt > 1 && CpuExperts::supported()) cpu.reset(new CpuExperts(nt - 1)), cpu->bits8 = env_i("DS4_CPU_BITS", 16) == 8;
+        else if (nt > 1) std::fprintf(stderr, "ds4: built without AVX-512 VNNI: the cards compute every expert\n");
         cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 6.f : 2.2f) / (float) std::max(1, nt);
         plans.resize((size_t) NL);
         std::fprintf(stderr,
@@ -3451,6 +3452,17 @@ struct Engine {
 
 #include "ds4_draft.cuh"
 #include "ds4_serve.cuh"
+
+// The CPU files' tables are made before main(), with AVX-512 code if they were compiled for it: on another processor the program would end there with SIGILL
+__attribute__((constructor(101))) static void fits_the_processor() {
+    if (!ds4::CPU_VNNI) return;
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("bmi2")) return;
+    static const char m[] = "ds4: this program was built for a processor with AVX-512 VNNI, and this one has none. Build it here (bash build.sh), or with VNNI=0\n";
+    if (write(2, m, sizeof m - 1)) {}
+    _exit(1);
+}
 
 int main(int argc, char** argv) {
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);   // a hardware queue a stream: a kernel that waits for the other card must not hold others back
