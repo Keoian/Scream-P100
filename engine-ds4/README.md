@@ -203,7 +203,8 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | Variable | Default | |
 |---|---|---|
 | `DS4_MTP` / `DS4_SPEC` | none / 1, V4.1: 2 | the draft head's or the drafter's file; its drafts a window (server) |
-| `DS4_ENGRAM` / `DS4_ENGRAM_READERS` | none / 96 | V4.1: the Engram table's file; threads that read it for a chunk |
+| `DS4_ENGRAM` / `DS4_ENGRAM_READERS` | none / 96 | V4.1: the Engram table's file; threads that read it for a chunk (at least one) |
+| `DS4_EG_AHEAD` | 1 | V4.1: a window's Engram rows are read by a thread while the cards work, each layer waits for its own only; 0: before the window |
 | `DS4_LOOKUP` | 3 | drafts from the conversation itself (server; 0: none) |
 | `DS4_CHUNK` / `DS4_CHUNK_MIN` | 16384 / 32 | a prompt's chunks; shorter reads go in windows of 4 |
 | `DS4_HEAT` / `DS4_HEAT_KEEP` | `~/.cache/ds4/heat.bin` (server) / 0 | how often each expert was missed; 1: only read |
