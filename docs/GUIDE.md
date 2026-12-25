@@ -111,7 +111,9 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   loads. A row whose chunks do not divide by 5 but do divide by 8, 4 or 2 — Qwen4-35B-A3B's gate|up rows, 2,048 values,
   eight chunks of 256, and a card's down row, 256 values, two chunks of 128 — takes that many lanes instead of one,
   one chunk a lane, and lane 0 adds the parts in chunk order. Each lane rounds its own chunk before the add, so a split
-  row's sum is not the single-lane kernel's bit for bit. The window's shared memory caps the lane count (a GP100/GP102
+  row's sum is not the single-lane kernel's bit for bit, and at temperature 0 the text can differ from one load to the
+  next: the draft length comes from measured round times (`FNX_DRAFT_COST_LIVE`, on by default), so the window sizes a
+  load runs are not the next load's. The window's shared memory caps the lane count (a GP100/GP102
   block gets 48 KB): an eight-token window runs 4 lanes, a 12- or 16-token one falls back to the single-lane kernel,
   and a two-chunk row splits only up to eight rows.
 - **Everything else stays the P100's kernels.** The attention (prompt, and decode with the profile's `FNX_P100_ATTN_DEC=1`)
