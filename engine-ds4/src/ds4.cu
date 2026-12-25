@@ -1016,6 +1016,7 @@ struct Engine {
             tables(K);
             buffers(K);
         }
+        if (!a.virt) inboxes();
         const double t1 = now_s();
         // the experts' halves in page-locked RAM
         double slow = 0;
@@ -1169,12 +1170,37 @@ struct Engine {
             for (int c = 0; c < NC; ++c) CK(cudaSetDevice(c)), CK(cudaFree(d[c]));
             if (ok) {
                 std::fprintf(stderr, "ds4: copies between the cards %s, %.1f GB/s\n", p2p ? "card to card" : "through host memory", 2.0 * n * 4 / t / 1e9);
+                far = !p2p;
                 return;
             }
             if (!p2p) throw std::runtime_error("ds4: copies between the cards do not arrive");
             p2p = false;
             for (int c = 0; c < NC; ++c) CK(cudaSetDevice(c)), cudaDeviceDisablePeerAccess(1 - c), cudaGetLastError();
         }
+    }
+    // The windows' exchange. Without peer access a card's words must reach the other one through RAM while that one waits for them; if they do
+    // not, the driver's copies stay
+    void inboxes() {
+        if (far) {
+            const int n = XR << 13;
+            for (int c = 0; c < NC && far; ++c) {   // card c's words
+                Card &K = cards[c], &O = cards[1 - c];
+                const unsigned long long base = 0x9e3779b97f4a7c15ull * (unsigned long long) (c + 1);
+                int bad = 0, *b;
+                CK(cudaSetDevice(O.dev)), CK(cudaMalloc((void**) &b, 4)), CK(cudaMemset(b, 0, 4)), CK(cudaDeviceSynchronize());
+                k_probe_get<<<16, 256, 0, O.s>>>(O.in, n, base, b);
+                CK(cudaGetLastError());
+                CK(cudaSetDevice(K.dev));
+                k_probe_put<<<16, 256, 0, K.s>>>(O.in, n, base);
+                CK(cudaGetLastError()), CK(cudaStreamSynchronize(K.s));
+                CK(cudaSetDevice(O.dev));
+                CK(cudaMemcpyAsync(&bad, b, 4, cudaMemcpyDeviceToHost, O.s)), CK(cudaStreamSynchronize(O.s)), CK(cudaFree(b));
+                std::memset(O.in, 0, (size_t) XR << 16);
+                far = bad == 0;
+            }
+            if (!far) std::fprintf(stderr, "ds4: words stored in host memory do not reach the other card\n");
+        }
+        std::fprintf(stderr, "ds4: the windows' exchange: %s\n", !words() ? "copies by the driver" : p2p ? "words, card to card" : "words, through page-locked RAM");
     }
 #ifdef DS41
     void tables(Card& K) {
@@ -1434,9 +1460,13 @@ struct Engine {
             if (K.c == 0) hw1 = (float*) mapped((size_t) K.dw2.cols * 4);
 #endif
         }
-        K.in = (unsigned long long*) (((uintptr_t) K.dalloc((size_t) (XR + 1) << 16) + 0xffff) & ~(uintptr_t) 0xffff);   // each exchange's rows in a page of 64 KiB
+        void* in = nullptr;
+        if (far) CK(cudaHostAlloc(&in, (size_t) (XR + 1) << 16, cudaHostAllocPortable | cudaHostAllocMapped));
+        else in = K.dalloc((size_t) (XR + 1) << 16);
+        K.in = (unsigned long long*) (((uintptr_t) in + 0xffff) & ~(uintptr_t) 0xffff);   // each exchange's rows in a page of 64 KiB
         static_assert(TW * N / 2 * 8 <= 65536, "an exchange must fit a page");
-        CK(cudaMemset(K.in, 0, (size_t) XR << 16));
+        if (far) std::memset(K.in, 0, (size_t) XR << 16);
+        else CK(cudaMemset(K.in, 0, (size_t) XR << 16));
         for (auto& w : K.hcg) w = (unsigned long long*) K.dalloc((size_t) TW * HcG * 8), CK(cudaMemset(w, 0, (size_t) TW * HcG * 8));
         if (P.TC && K.c == 0) {
             const size_t n = (size_t) (phn = std::min(P.TC, spec_min));
@@ -2664,7 +2694,8 @@ struct Engine {
     // a window's exchange: the experts' sum or the join writes this card's part into the other card's inbox; the join takes words as they come
     bool p2p = false;
     int xwords = env_i("DS4_XWORDS", 1), fuse = env_i("DS4_FUSE", 1);
-    bool words() const { return xwords && p2p && !a.virt; }   // (on one card a waiting kernel can hold the other's back for good: seen under WSL)
+    bool far = false;   // no peer access: the inboxes lie in page-locked RAM, where both cards reach them (as engine-m5n's, M5N_XCHG=host)
+    bool words() const { return xwords && (p2p || far) && !a.virt; }   // (on one card a waiting kernel can hold the other's back for good: seen under WSL)
     Send to_other(Card& K) { return words() ? Send{cards[1 - K.c].in + ((size_t) (K.xt % XR) << 13), (unsigned) (1 + K.xt % 65535)} : Send{}; }
     void flush(cudaStream_t s) { if (a.virt) cudaStreamQuery(s); }   // (WSL's driver keeps launches back until somebody asks)
     // the streams read for sublayer sub (2 il: attention, 2 il + 1: experts) behind the join I, in one kernel
@@ -2694,7 +2725,7 @@ struct Engine {
             if (!fuse) next = -1;
             HcIn I;
             if (words()) {
-                I.p0 = K.part, I.in = K.in + ((size_t) (K.xt % XR) << 13), I.tag = (unsigned) (1 + K.xt % 65535), I.c = K.c;
+                I.p0 = K.part, I.in = K.in + ((size_t) (K.xt % XR) << 13), I.tag = (unsigned) (1 + K.xt % 65535), I.c = K.c, I.far = far;
                 if (!sent) I.X = to_other(K);
                 ++K.xt;
             } else {
@@ -3538,6 +3569,7 @@ int main(int argc, char** argv) {
             if (E.cpu) E.cpu->bits8 = (int) num("bits", env_i("DS4_CPU_BITS", 16)) == 8;
             if (E.cpu && r.count("spin")) E.cpu->spin_ms = (int) num("spin", 60);
 
+            E.xwords = (int) num("xwords", env_i("DS4_XWORDS", 1));
             E.prune = (int) num("prune", 1), E.split_min = (int) num("split", env_i("DS4_PF_SPLIT", 1024));
             E.fetchers = (int) num("fetch", 16), E.cpub_ms = (float) num("cpub", 0.010);
             if (E.cpub && r.count("pthreads")) E.cpub->use((int) num("pthreads", 9));
