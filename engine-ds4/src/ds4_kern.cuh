@@ -99,6 +99,21 @@ __device__ __forceinline__ void x_wait(volatile unsigned long long* o, unsigned 
     *o = 0;
     a = __uint_as_float((unsigned) w << 8), b = __uint_as_float((unsigned) (w >> 24) << 8);
 }
+// the check of an inbox in the host's RAM at the start: one card waits for n words while the other one stores them, as the exchanges do
+__device__ __forceinline__ unsigned long long probe(unsigned long long base, int i) { return base + (unsigned long long) i * 2654435761ull; }
+__global__ void k_probe_put(unsigned long long* in, int n, unsigned long long base) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) in[i] = probe(base, i);
+}
+__global__ void k_probe_get(volatile unsigned long long* in, int n, unsigned long long base, int* bad) {
+    const long long t0 = clock64();
+    int b = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        bool ok;
+        while (!(ok = in[i] == probe(base, i)) && clock64() - t0 < 3000000000LL) {}   // 2 s
+        b += !ok;
+    }
+    if (b) atomicAdd(bad, b);
+}
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float swiglu(float g, float u) { return silu(fminf(g, SWLIM)) * fminf(fmaxf(u, -SWLIM), SWLIM); }
@@ -518,6 +533,7 @@ struct HcIn {
     unsigned tag = 0;
     int c = 0;
     Send X{};
+    bool far = false;                           // the inbox lies in the host's RAM
 };
 __device__ __forceinline__ float g_wait(volatile unsigned long long* o, unsigned tag) {
     unsigned long long w = *o;

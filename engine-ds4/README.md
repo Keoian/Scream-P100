@@ -150,7 +150,7 @@ We have run the real models on two P100 only. One report from another machine, V
   cards compute every expert), 128 GB of DDR3, PCIe 3.0 x16 without P2P. With `DS4_RAM_PROBE=0 DS4_LOAD_THREADS=1 DS4_ENGRAM_READERS=8`, 64k of context and chunks of 4,096 it
   page-locked 115 GB and kept 10.9 % of the experts in VRAM: **28.1 tok/s** writing (median of five replies of 250 tokens), 26.9 after a prompt of 3,829 tokens. That prompt was read
   at **423 tok/s** with DSpark loaded. On 12 GB cards the drafter did not pay: it takes slots from the experts (8.6 % left), and writing fell to 25.9. The logits were not compared with
-  llama.cpp's there.
+  llama.cpp's there. With the windows' sums exchanged through page-locked RAM (`DS4_XWORDS`, the default since) writing gained 11 %: 27.8 -> 30.8 tok/s in one run.
 
 Until 25 Dec the CPU's files were always compiled for AVX-512: on this Xeon the program ended with SIGILL before its first line.
 
@@ -219,6 +219,7 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_GUESS` / `DS4_FILL` | 1 / 0 | copies ahead a layer; copies behind for experts the CPU computed |
 | `DS4_SLOTS` / `DS4_VRAM_KEEP_MIB` | what fits / 150 | expert slots a card; VRAM left free |
 | `DS4_P2P`, `DS4_OUT4`, `DS4_FUSE` | 1 | 0: through host memory; the output in 8 bits; separate join kernels |
+| `DS4_XWORDS` | 1 | how two cards exchange a window's sums: words that the kernels themselves store and wait for, card to card or, without P2P, through page-locked RAM; 0: copies by the driver |
 | `DS4_EFFORT`, `DS4_TEMP`, `DS4_TOP_P` | high, 0.6, 0.95 | the server's defaults (ours, not DeepSeek's recommendation) |
 
 ## What was tried, and what it brought
