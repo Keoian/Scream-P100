@@ -571,7 +571,7 @@ is read, and puts back the limit it found 2 s after the last long read ends (rea
   sudo without a password for `nvidia-smi`, for example a file `/etc/sudoers.d/nvidia-smi` (made with `visudo -f`) holding
   `youruser ALL=(root) NOPASSWD: /usr/bin/nvidia-smi`. If the command fails, the read goes on at the old limit and the log says
   `(the command failed)`.
-- While the limit is up, the limit to go back to is kept in `/dev/shm/q4e-read-power-<uid>`. An engine killed during a read,
+- While the limit is up, the limit to go back to is kept in `/dev/shm/p100-read-power-<uid>` (one name for all our engines since 26 December). An engine killed during a read,
   or in the 2 s after it, leaves the cards at W and that file behind; the next start sets the limit in the file again.
 - The cards compute the same at any limit: with both switches on, 16 short prompts and a 36k prompt gave the same logits, bit
   for bit, as with both off.
