@@ -21,7 +21,7 @@ if [ -z "${CPUFLAGS+x}" ]; then
 fi
 O=
 for c in $CPUS; do nice -n 10 "$CXX" -O3 -std=c++17 $M $CPUFLAGS -c "$D/src/$c.cpp" -o "$OUT.$c.o" || exit 1; O="$O $OUT.$c.o"; done
-(nice -n 10 "${NVCC:-nvcc}" -O3 -std=c++17 $M -arch="$ARCH" -ccbin "$CXX" -diag-suppress 177 -lineinfo -o "$OUT.new" "$D/src/ds4.cu" "$D/src/gguf_min.cpp" "$D/src/q4e_serve.cpp" $O -lcublas > "$OUT.log" 2>&1) &
+(nice -n 10 "${NVCC:-nvcc}" -O3 -std=c++17 $M -arch="$ARCH" -DDS4_ARCH="${ARCH#sm_}" -ccbin "$CXX" -diag-suppress 177 -lineinfo -o "$OUT.new" "$D/src/ds4.cu" "$D/src/gguf_min.cpp" "$D/src/q4e_serve.cpp" $O -lcublas > "$OUT.log" 2>&1) &
 P=$!
 while kill -0 $P 2>/dev/null; do
   if [ "$(avail)" -lt 6 ]; then echo "build: RAM low ($(avail) GiB), stopped"; pkill -P $P; kill $P; exit 1; fi

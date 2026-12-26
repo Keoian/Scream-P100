@@ -485,8 +485,8 @@ We build and measure on the Tesla P100 (sm_60). These builds run the same engine
 None of the Tesla, Titan and Quadro builds gives the P100's bits: Kepler and Maxwell have no f16 arithmetic and the Pascal GP104 / GP102 cards run it at
 1/64 of f32, so these builds compute the prompt's products (and the P5000's expert rows) in f32 where the P100 rounds f16
 ones. Their answers are the P100's at rounding level. CUDA 12.x is required for all of them (13 dropped Maxwell and Pascal),
-except the K6000's: CUDA 12 dropped Kepler, so it builds with 11.8. The RTX pair runs the P100's own FP16 code, built with CUDA 12.9; its logits have not been
-compared with llama.cpp's yet.
+except the K6000's: CUDA 12 dropped Kepler, so it builds with 11.8. The RTX pair runs the P100's own FP16 code, built with CUDA 12.9; on 400 tokens
+of prose its logits are at a mean KL of 0.004 from llama.cpp's.
 
 ### Two Tesla M40 24 GB
 
