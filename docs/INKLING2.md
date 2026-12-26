@@ -14,7 +14,13 @@ them, and code in a prompt is tokenized as written. **Short pieces 18-22 % faste
 409, the experts of the last 4 layers no longer go through f32 copies. **One P100 too** (23 Nov, `ink2_1c`,
 [below](#one-p100-ink2_1c-23-nov)): `INK2_CARDS=1`, the most used experts in VRAM and the rest in RAM with an on-card cache,
 40 tok/s fresh writing exactly (45/45 functions, as two cards) within 8 GB of RAM, or 48 tok/s within 6 GB with the lossy
-`INK2_LOSSY=1`. **Several chats at once** (24 Nov, two test builds, [below](#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)):
+`INK2_LOSSY=1`. **One Quadro P5000 16 GB too** (6 Dec, `build.sh --p5000`, mdh-technics's run): the same sources built for
+sm_61, run with `INK2_CARDS=1` on one P5000; 16 GB like the one-card P100 and the same expert placement rule, 30.6 tok/s
+fresh writing, 38.2 on the edit and 246 tok/s reading 53.2k at CTX 57344, details in
+[INKLING2-P5000.md](INKLING2-P5000.md). **Two P5000s too** (9 Dec, the default two-card build, mdh-technics's run): the
+whole model in VRAM (7.36 GiB of experts a card), 53.9 tok/s fresh writing, 81.7 on the edit and 490 tok/s reading 53.2k at
+the same context. **Several chats at once** (24 Nov, two test builds,
+[below](#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)):
 `INK2_MULTI=tpb` writes for up to 4 agents together, 121 / 134 / 136 tok/s in all for 2 / 3 / 4 instead of ~85 one after another,
 while a single chat stays bit for bit `ink2_v1`; `INK2_MULTI=pp`, a pipeline with half of the layers on each card, reaches
 148 tok/s with 4 and 162-166 with 6. Every conversation's output is the same alone and beside the others. **Reading 3 % faster
@@ -489,6 +495,17 @@ Checked on the real engine with DFlash 2, 125 W a card:
   streamed.
 
 `INK2_JSON_SCHEMA=0` ignores `response_format` as before; `INK2_ANSWER_RESERVE=0` turns the reserve off.
+
+**A cut reply's cached count (p85, 9 Dec, issue #45).** The engine sends its totals (the cached prompt tokens among them) in
+its last line. A reply the server cuts (a loop, the budget, the answer reserve) never gets that line, and the server counted
+its prompt as read from token 0: `timings.cache_n` 0 and `prompt_n` the whole prompt, though the engine had gone back to
+its checkpoint as always. The reserve made this common: at `max_tokens` 400 it closes any reasoning past 300 tokens. Now
+the engine sends the read's numbers in a line of their own before the first token (`{"read": {"cached": .., "read_s": ..,
+"back": .., "ckpts": ..}}`; older servers skip it), and the server takes them from there. An engine built before p85
+gets the server's estimate, the one `/slots` shows while a prompt is read. Nothing else changes: the same tokens, bit for
+bit. Checked with `tools/conversation_check.py` (262144, DFlash 2): step 3b said `read 13068, cached 0` before, though its first
+byte came after 0.63 s (the first turn's real read of 13k tokens: 17 s); with p85 `read 117, cached 12951`, and 12984 (the
+estimate) with an engine from before p85.
 
 ## Attention at depth: the int8 rows up front (p70, p72, 27 Nov)
 

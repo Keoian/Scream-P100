@@ -1634,10 +1634,21 @@ static int qsa_sel_selftest() {
 }
 void qsa_set_cm_test() { if (env_int("FNX_QSA_SELTEST", 0)) qsa_sel_selftest(); }
 
+// FNX_QSA_SEL=2: whether the windows being captured reach QSA_CM_MIN blocks (the engine says so before a window graph is made, and keeps it
+// in the graph's key). Shallower windows launch exactly FNX_QSA_SEL=1's kernel: no k_qsa_cmax launch, and k_idx_select_c's own instance
+// (two blocks a multiprocessor) rather than the chunk path's (one), which cost writing ~4 % at 132k on a PCIe x4 box
+static bool qsa_deep_ = false;
+int qsa_sel_mode() {
+    static const int sel = (int) env_int("FNX_QSA_SEL", 0);
+    return sel;
+}
+int qsa_deep_min_pos() { return QSA_CM_MIN * QSA_POOL; }
+void qsa_set_deep(bool deep) { qsa_deep_ = deep; }
+
 static void qsa_select_rows(const float* scores, int* cells, int* n_cells, int max_pools, const int* pos0, int T, int card, cudaStream_t s) {
     qsa_dump_scores(scores, max_pools, pos0, T, card, s);
-    static const int sel = (int) env_int("FNX_QSA_SEL", 0);
-    if (sel == 2 && T <= MAXT) {   // a window's rows (a prompt's groups of more rows: as FNX_QSA_SEL=1)
+    const int sel = qsa_sel_mode();
+    if (sel == 2 && T <= MAXT && qsa_deep_) {   // a deep window's rows (a prompt's groups of more rows, shallow windows: as FNX_QSA_SEL=1)
         if (unsigned* cm = qsa_cm_[qsa_cm_dev()]) {
             k_qsa_cmax<<<dim3(QSA_CMB, T), QSA_SEL_THREADS, 0, s>>>(scores, cm, max_pools, pos0);
             k_idx_select_c<2048, true><<<T, QSA_SEL_THREADS, 0, s>>>(scores, cells, n_cells, max_pools, pos0, card, cm);

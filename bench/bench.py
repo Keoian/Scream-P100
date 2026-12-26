@@ -40,8 +40,17 @@ INPUT_PATHS = ("docs", "src", "tools/collect_profile_traces.py")
 # benchmark, each on a freshly loaded engine, one run each (README, "Our numbers"), on this folder's sources built with jobs of
 # 96 rows (build.sh's default; e56c3f60): UD-Q4_K_XL on 16 Nov 2026, IQ3_S and Edge0-145B on 17 Nov, all before 18 Nov's switch
 # (FNX_MTP_NORM_STREAMS) and UD-Q4_K_XL settings, with which this benchmark has not been run (README, "Unsloth's UD-Q4_K_XL").
-# Keys: --ours, or the model the server reports (auto: q4_k_xl is the 512k profile; edge0 Edge0-145B's).
+# Keys: --ours, or the model the server reports (auto: qwen4_35b_q4e for any Qwen4 model; q4_k_xl is Flash-Next's 512k profile; edge0
+# Edge0-145B's). Qwen4-35B-A3B (UD-Q4_K_XL, 768k): 7 Dec 2026 at 125 W a card, with Qwen's MTP update of 7 Dec, through our port of
+# these tests (the same prompts; the long read is 36,406 Qwen4 tokens), one run, no medium test; qwen4_35b_q4e is our q4e engine
+# (setup.sh's default), qwen4_35b strata-split-2 (setup.sh --engine split; --ours qwen4_35b: the server reports the same model)
 REFERENCE = {
+    "qwen4_35b": {
+        "fresh": 151.45, "edit_py": 271.95, "edit_md": 281.2, "long_read": 1718.4, "long_write": 133.0,
+    },
+    "qwen4_35b_q4e": {
+        "fresh": 152.65, "edit_py": 291.15, "edit_md": 302.95, "long_read": 1730.9, "long_write": 127.3,
+    },
     "iq3_s": {   # the IQ3_S profile (512k); that morning's first run with pictures on this file (our rounds: first answer 2.6-2.7 s)
         "fresh": 66.45, "edit_py": 110.65, "edit_md": 115.8, "long_read": 1012.1, "long_write": 61.5,
         "medium": {6000: 729, 12000: 854, 18000: 900, 24000: 842, 36000: 1000, 48000: 927, 72000: 961},
@@ -259,8 +268,9 @@ def summary(results, ours):
         row("long read", r["long"].get("read_tok_s"), "long_read")
         row("long, write", r["long"].get("write_tok_s"), "long_write")
     if "medium" in r:
-        for chars, mine in ref["medium"].items():
-            v = r["medium"].get(str(chars), {})
+        meds = ref.get("medium", {})
+        for chars in sorted(set(meds) | {int(k) for k in r["medium"]}):
+            v, mine = r["medium"].get(str(chars), {}), meds.get(chars, "-")
             lines.append(f"{'medium ' + str(chars // 1000) + 'k ch':<16}{v.get('tok_s', '-'):>10}{mine:>10}  tok/s  "
                          f"({v.get('read', '?')} tokens)")
     if "image" in r:
@@ -270,11 +280,14 @@ def summary(results, ours):
 
 
 def which_reference(b):
-    """auto: q4_k_xl or edge0 when the server's model name says so, else iq3_s (the 64 GB mode is chosen with --ours)."""
+    """auto: qwen4_35b_q4e, q4_k_xl or edge0 when the server's model name says so, else iq3_s (the 64 GB mode is chosen with --ours).
+    Qwen4 first: its UD-Q4_K_XL's name has q4_k_xl in it too (until 7 Dec Qwen4 servers got Flash-Next's numbers beside theirs)."""
     try:
         ids = [m.get("id", "") for m in b.http("GET", "/v1/models", timeout=10).get("data", [])]
     except Exception:
         ids = []
+    if any("qwen4" in i.lower() for i in ids):
+        return "qwen4_35b_q4e"
     if any("edge0" in i.lower() for i in ids):
         return "edge0"
     return "q4_k_xl" if any("q4_k_xl" in i.lower() for i in ids) else "iq3_s"

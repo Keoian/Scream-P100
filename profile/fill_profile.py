@@ -12,8 +12,18 @@
              flash-next-q4_k_xl-512k.template.json (README, "Unsloth's UD-Q4_K_XL"; its 256k one with
              --template profile/flash-next-q4_k_xl-256k.template.json); edge0: Edge0's Edge0-145B-NVFP4,
              flash-next-edge0-512k.template.json (README, "Edge0-145B"); qwen4_35b: Unsloth's UD-Q4_K_XL of Qwen4-35B-A3B,
-             qwen4-35b-q4_k_xl-768k.template.json (docs/QWEN4-35B.md; its draft layer is in the GGUF, so --mtp is unused, and its
-             engine is build-q35/split/strata-split-2)
+             on q4e (engine-q4e/build/q4e) qwen4-35b-q4e-768k.template.json, or its -one template with --one-chat (docs/Q4E.md);
+             with --engine split qwen4-35b-q4_k_xl-768k.template.json and build-q35/split/strata-split-2 (docs/QWEN4-35B.md; its
+             draft layer is in the GGUF, so --mtp is unused)
+--engine     for qwen4_35b: q4e (default), our own engine (four chats at once, or one with --one-chat; docs/Q4E.md); split:
+             strata-split-2. The other models: split only (the default for them)
+--quant      for qwen4_35b on q4e (docs/Q4E.md, "Other weights"): q4_k_xl (default), Unsloth's UD-Q4_K_XL; q5_k_xl,
+             Unsloth's UD-Q5_K_XL (one conversation, 262,144 positions on two 16 GB cards, the read in chunks of 1024: its
+             weights leave ~1.7 GB a card); abliterated, SC117's abliterated UD-Q4_K_XL (refusals removed; the same settings as
+             q4_k_xl); q3_k_xl, Unsloth's UD-Q3_K_XL (IQ3_S / IQ4_XS gate/up experts; q4_k_xl's settings, and the four-chat config
+             reads in chunks of 4096)
+--one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
+             chunks of 4096; docs/Q4E.md, "One chat or four")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
 --tokenizer  the tokenizer folder (vocab.json, merges.txt, chat_template.jinja ...; README, "The tokenizer folder")
 --vision-exe Strata's strata-vision; leave it out to run without pictures (the "vision" block and --vision go)
@@ -58,6 +68,8 @@ length, other switches) is edited in the written JSON; docs/SWITCHES.md lists th
 """
 import argparse
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -78,12 +90,48 @@ MODELS = {
     "qwen4_35b": ("qwen4-35b-q4_k_xl-768k.template.json",
                   [f"Qwen4-35B-A3B-UD-Q4_K_XL-0000{i}-of-00002.gguf" for i in (1, 2)]),
 }
+# Qwen4-35B-A3B's weights on q4e (docs/Q4E.md, "Other weights"): the files and the name the server reports. The templates name
+# UD-Q4_K_XL's files; another quant swaps them (12 Dec 2026)
+QWEN4_QUANTS = {
+    "q4_k_xl": ("Qwen4-35B-A3B-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl"),
+    "q5_k_xl": ("Qwen4-35B-A3B-UD-Q5_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q5_k_xl"),
+    "abliterated": ("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl-abliterated"),
+    "q3_k_xl": ("Qwen4-35B-A3B-UD-Q3_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q3_k_xl"),
+}
+# UD-Q5_K_XL on two 16 GB cards (12 Dec 2026): its weights leave ~1.66 GB a card (q4e stores its Q6_K experts without a pad):
+# one conversation of 262,144 positions in two tiers, chunks of 1024 for the read and ~37,700 positions cached on the cards; 524,288
+# positions do not fit beside the window graphs and the reader. Cards with more memory can raise --max-context in the written config
+Q5_MAX_CONTEXT = "262144"
+
+
+def display_cards(cards):
+    """The listed cards that drive a display (nvidia-smi's display_active), or none if it cannot be asked.
+    A card with a display has ~0.9 GB less for the engine's K/V; the q4e 768k profile then needs a smaller keep tier."""
+    if not shutil.which("nvidia-smi"):
+        return set()
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,display_active", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    on = set()
+    for line in out.splitlines():
+        try:
+            i, v = (x.strip() for x in line.split(","))
+            if v.lower() == "enabled":
+                on.add(int(i))
+        except ValueError:
+            continue
+    return {int(c) for c in cards if c.strip().isdigit()} & on
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", required=True)
     ap.add_argument("--model", choices=sorted(MODELS), default="iq3_s")
+    ap.add_argument("--engine", choices=["split", "q4e"],
+                    help="q4e (the default for --model qwen4_35b), our own engine (engine-q4e/, bash engine-q4e/build.sh; "
+                         "docs/Q4E.md); split (the default for the other models): strata-split-2")
     ap.add_argument("--mtp", required=True)
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--vision-exe")
@@ -108,7 +156,14 @@ def main():
     ap.add_argument("--coder", action="store_true", help="only the Coder release's experts (README, \"Coder\")")
     ap.add_argument("--fast", action="store_true",
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
+    ap.add_argument("--one-chat", action="store_true", help="with --engine q4e: one conversation at a time (reads faster)")
+    ap.add_argument("--quant", choices=sorted(QWEN4_QUANTS), default="q4_k_xl",
+                    help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 262,144 positions on 16 GB cards), "
+                         "q3_k_xl (Unsloth's UD-Q3_K_XL) or abliterated (SC117's abliterated UD-Q4_K_XL; docs/Q4E.md, \"Other weights\")")
     ap.add_argument("--template", help="another template than the model's")
+    ap.add_argument("--p5000", action="store_true",
+                    help="two Quadro P5000 (sm_61): FNX_PF_F16ACC=0 (GP104's FP16 runs at 1/64 of its FP32 rate), --lookup 3 and "
+                         "FNX_READ_WINDOWS=32 (windows over four rows cost more than they pay)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -138,6 +193,20 @@ def main():
     if len(cards) != 2 or not all(c.strip().isdigit() for c in cards) or cards[0].strip() == cards[1].strip():
         sys.exit("--gpu: two different card numbers, e.g. 0,1")
     template, files = MODELS[a.model]
+    if a.engine is None:   # Qwen4-35B-A3B on q4e unless --engine split
+        a.engine = "q4e" if a.model == "qwen4_35b" else "split"
+    if a.one_chat and a.engine != "q4e":
+        sys.exit("--one-chat: with --engine q4e only")
+    if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
+        if a.model != "qwen4_35b":
+            sys.exit("--engine q4e: only with --model qwen4_35b")
+        template = "qwen4-35b-q4e-768k-one.template.json" if a.one_chat else "qwen4-35b-q4e-768k.template.json"
+        if a.quant == "q5_k_xl":   # one conversation anyway: the four-chat template without its extra slots (below)
+            template = "qwen4-35b-q4e-768k.template.json"
+        if not a.exe:
+            a.exe = str(RELEASE / "engine-q4e" / ("build-p5000" if a.p5000 else "build") / "q4e")
+    if a.quant != "q4_k_xl" and a.engine != "q4e":
+        sys.exit("--quant: with --model qwen4_35b on --engine q4e only")
     if a.model == "qwen4_35b":
         # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path, the picture encoder on the CPU
         # (docs/QWEN4-35B.md)
@@ -162,7 +231,48 @@ def main():
         return x
 
     cfg = fill(json.loads(Path(a.template or HERE / template).read_text(encoding="utf-8")))
+    if a.engine == "q4e" and a.quant != "q4_k_xl":
+        name, cfg["model_name"] = QWEN4_QUANTS[a.quant]
+        files = [name.format(i) for i in (1, 2)]
+        q4 = QWEN4_QUANTS["q4_k_xl"][0].format(1)
+        cfg["args"] = [x.replace(q4, files[0]) for x in cfg["args"]]
+        if "vision" in cfg:
+            cfg["vision"]["model"] = cfg["vision"]["model"].replace(q4, files[0])
+    if a.engine == "q4e" and a.quant == "q5_k_xl":
+        # 12 Dec 2026, two P100 16 GB: one conversation of 262,144 positions (two tiers), the read in chunks of 1024, 1000 MiB kept a
+        # card for the window graphs, the drafter and the reader
+        cfg["args"][cfg["args"].index("--max-context") + 1] = Q5_MAX_CONTEXT
+        if "--batch" in cfg["args"]:
+            i = cfg["args"].index("--batch")
+            del cfg["args"][i:i + 2]
+        for k in ("Q4E_SLOT_CTX", "Q4E_KV_MIN_CACHE", "Q4E_KV_KEEP_MIB"):
+            cfg["env"].pop(k, None)
+        cfg["env"]["Q4E_PF_CHUNK"] = "1024"
+        cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "1000"
+    if a.engine == "q4e" and a.quant == "q3_k_xl" and "--batch" in cfg["args"]:
+        # 12 Dec 2026: UD-Q3_K_XL leaves 2.8 GB more a card, so the four-chat config reads in chunks of 4096 too (36k read 1,727 ->
+        # 1,820 tok/s) and still keeps ~191,000 positions on the cards
+        cfg["env"]["Q4E_PF_CHUNK"] = "4096"
+        cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
     cfg["gpu"] = ",".join(c.strip() for c in cards)
+    if a.p5000 and a.engine == "q4e":
+        # q4e's sm_61 prompt path is selected at compile time (engine-q4e/build.sh --p5000), and its windows are f32 already:
+        # the main engine's FNX_P5000_* switches do not exist here, and its --lookup 3 (16-row verify windows) does not apply.
+        # A card that drives a display has ~0.9 GB less free: the 768k profile's 20,480-position cache plus the template's 1500 MiB
+        # keep tier then do not fit (the engine refuses to start). 900 MiB leaves the chunked reader's buffers and one slot; a
+        # headless machine keeps 1500 and the extra slots (docs/Q4E.md, "Two Quadro P5000 16 GB").
+        if display_cards([c.strip() for c in cards]):
+            cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "900"
+    elif a.p5000:
+        # GP104 (Quadro P5000): f16 products run at 1/64 of f32, so the P100 profile's f16-accumulating dense path is poison
+        # there; the engine's sm_61 dense path dequantizes to f32 and uses SGEMM whichever way this is set (docs/GUIDE.md)
+        cfg["env"]["FNX_PF_F16ACC"] = "0"
+        # the M40 port's lesson on the same cards (docs/GUIDE.md, "Two Quadro P5000 16 GB"): a 16-row verify window costs about
+        # three times an 8-row one, and the f32 row kernels' 5-lanes-a-row form (T <= 4) is the fast one; --lookup 3 keeps
+        # lookup windows at four rows. Prompts over 32 rows take the prompt path (SGEMM) instead of the row kernels.
+        # Edits with 15 rows: 39.5 / 38.8 tok/s; with 3: 58.9 / 60.9 (docs/GUIDE.md, "Two Quadro P5000 16 GB")
+        cfg["args"][cfg["args"].index("--lookup") + 1] = "3"
+        cfg["env"]["FNX_READ_WINDOWS"] = "32"
     if a.draft_vocab:
         cfg["args"][cfg["args"].index("--draft-vocab") + 1] = str(Path(a.draft_vocab).resolve())
     if not a.vision_exe:
@@ -245,8 +355,9 @@ def main():
     native =Path(cfg["args"][cfg["args"].index("--native") + 1])
     need = [str(native.with_name(f)) for f in files] + [
             cfg["args"][cfg["args"].index("--draft-vocab") + 1],
-            cfg["env"]["FNX_EXPERT_PROFILE"], cfg["tokenizer"] + "/vocab.json", cfg["tokenizer"] + "/chat_template.jinja",
-            cfg["exe"]]
+            cfg["tokenizer"] + "/vocab.json", cfg["tokenizer"] + "/chat_template.jinja", cfg["exe"]]
+    if "FNX_EXPERT_PROFILE" in cfg["env"]:   # not q4e's
+        need.append(cfg["env"]["FNX_EXPERT_PROFILE"])
     mtp = cfg["args"][cfg["args"].index("--mtp") + 1]
     if mtp != "nextn":   # Qwen4-35B-A3B's draft layer is the GGUF's own: no runtime folder
         need += [mtp + "/dense.bin", mtp + ("/experts-q4_0.bin" if cfg["env"].get("FNX_MTP_EXPERTS") == "q4_0" else "/experts.bin")]
@@ -262,7 +373,7 @@ def main():
     if missing:
         sys.exit("missing, nothing written:\n  " + "\n  ".join(missing))
     Path(a.out).write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-    print(f"wrote {a.out} ({a.model}, FNX_ROUTE_PRIOR={cfg['env']['FNX_ROUTE_PRIOR']}, pictures {('on card ' + str(cfg['vision'].get('cuda_device', 0)) + ' while they come' if cfg['vision'].get('elastic') else 'on') if 'vision' in cfg else 'off'}, "
+    print(f"wrote {a.out} ({a.model}{', engine q4e' if a.engine == 'q4e' else ''}{', ' + a.quant if a.quant != 'q4_k_xl' else ''}, FNX_ROUTE_PRIOR={cfg['env'].get('FNX_ROUTE_PRIOR', '-')}, pictures {('on card ' + str(cfg['vision'].get('cuda_device', 0)) + ' while they come' if cfg['vision'].get('elastic') else 'on') if 'vision' in cfg else 'off'}, "
           f"{'64' if a.model == 'qwen4_35b' else a.ram} GB of RAM{f' (a RAM tier of at most {a.ssd_ram_gib:g} GiB a card)' if low else ''}"
           f"{', the Coder experts' if a.coder and not a.fast else ''}"
           f"{', FAST (lossy: Coder mask, λ 1.0, FNX_ONEHOP=2)' if a.fast else ''}"

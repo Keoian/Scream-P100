@@ -46,6 +46,19 @@ if command -v nvidia-smi >/dev/null; then
   [ -z "$busy" ] || say "WARNING: in use already: $busy"
 fi
 
+# two or more NUMA nodes (two-socket boards): the server and the engine spread their host memory over all of them. On one
+# node only, that node filled while the other stayed free, the kernel evicted the engine's page cache and swapped, and the
+# writing scattered by up to 20 % (7 Dec 2026, docs/Q4E.md). SCREAM_NUMA=0: as before
+numa=()
+if [ "${SCREAM_NUMA:-1}" != 0 ] && [ -d /sys/devices/system/node/node1 ]; then
+  if command -v numactl >/dev/null; then
+    numa=(numactl --interleave=all)
+    say "two NUMA nodes: host memory interleaved over both (SCREAM_NUMA=0 to turn off)"
+  else
+    say "NOTE: two NUMA nodes and no numactl; 'apt install numactl' lets run.sh spread host memory over both"
+  fi
+fi
+
 say "Strata's server on http://$HOST:$PORT with $CFG (the engine loads in about 5 minutes)"
 cd "$STRATA"
-exec "$PY" serve/server.py --engine strata --config "$CFG" --port "$PORT" --host "$HOST"
+exec ${numa[@]+"${numa[@]}"} "$PY" serve/server.py --engine strata --config "$CFG" --port "$PORT" --host "$HOST"

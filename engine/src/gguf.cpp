@@ -178,6 +178,13 @@ void Gguf::convert_small_tensors() {
     // Qwen4-35B-A3B (the newer converter's merged tensors): IQ4_NL token_embd, Q6_K output, BF16 PLE projections, F16 PLE conv,
     // Q8_0 beta/alpha and inject rows, a Q5_K draft layer: what the engine does not read goes to Q8_0 / F32 the same way
     mixed |= merged_ > 0;
+    // Some Qwen3.8 GGUFs (including Swift IQ4_NL) store host-gathered embeddings in a non-Q8_0 format. The conversion
+    // table below already converts those named tensors to the format the host reader expects; make sure it runs even when
+    // the routed experts themselves are all in a format the GPU kernels read natively.
+    for (const auto& kv : tensors_) {
+        const uint32_t want = conv::wanted_type(kv.first);
+        mixed |= want != 0xFFFFFFFFu && want != kv.second.type;
+    }
     if (!mixed) return;
     // the draft layer inside the file (the newer converter: blk.<block_count - nextn_predict_layers>, Qwen4-35B-A3B's blk.40)
     std::string draft;
@@ -220,6 +227,12 @@ void Gguf::convert_small_tensors() {
             const bool ple = t.type == T_BF16 && ((nl > 15 && t.name.compare(nl - 15, 15, ".ple_key.weight") == 0) ||
                                                   (nl > 17 && t.name.compare(nl - 17, 17, ".ple_value.weight") == 0));
             if (head || tok || ple) { ++kept_exact_; continue; }
+        }
+        if (merged_ > 0 && (t.type == T_BF16 || t.type == T_F16) && t.name.find("_exps.") != std::string::npos) {
+            owned_.emplace_back();
+            conv::convert(t, T_Q8_0, owned_.back());
+            ++converted_;
+            continue;
         }
         const uint32_t want = conv::wanted_type(t.name, draft);
         if (want == 0xFFFFFFFFu || want == t.type) continue;

@@ -3,6 +3,11 @@
 > ⚠️ **Measured on one machine only.** The model came out on 4 Dec 2026 and this port was written
 > the same day. One other machine has run it since, with UD-IQ4_XS and pictures ("Pictures" below); more reports are welcome.
 
+> 🆕 **Since 8 Dec 2026 Qwen4-35B-A3B runs on q4e by default**, our own engine: it writes, edits and reads faster than the
+> build below and serves one chat at a time or four at once, every answer the same as alone ([Q4E.md](Q4E.md)). `setup.sh
+> --model qwen4_35b` sets up q4e; this page is about `strata-split-2`'s build for it, which stays (`--engine split`) and
+> writes a little faster right after a long read.
+
 Alibaba's **Qwen4-35B-A3B** is a 35B MoE with about 3B active parameters, 256 experts, 8 of them a token, 40 layers and an
 MTP draft layer. It has a native context of 1,048,576 tokens. Its architecture is Flash-Next's (`qwen4exp`: hyper-connections,
 gated DeltaNet with full attention every fourth layer, the QSA indexer, the n-gram lookup table), only smaller. So it runs on
@@ -35,6 +40,11 @@ the test set of our Flash-Next builds, through the OpenAI API with the profile `
 5 Dec: Keoian's Q5_K prompt tiles (#30) and `FNX_FOLD_ALL` (#29), and the hc and expert row kernels of a contributor's patch
 set (`FNX_ROWS_W`); the code edits' answers are byte for byte those of 4 Dec. On 4 Dec's engine, at 185 W a card, the read
 took 1,767 tok/s.
+
+**Qwen's MTP update of 7 Dec** (Unsloth's revision `400b9113`, which `setup.sh` downloads since that day; only the draft
+layer's bytes changed, so the answers are the same; a first shard of the release before it is updated in place, 594 MB):
+fresh writing **151.5**, edits 272.0 / 281.2, the 36k read 1,718 and the answer after it 133.0 (7 Dec, 125 W, one run,
+under `numactl --interleave=all`). [docs/Q4E.md](Q4E.md#the-mtp-update-of-7-dec) has the details.
 
 The other profile we measured (64k, nothing borrowed from the experts) wrote fresh answers at 122.4 and edits at
 231 / 242. For scale, on the same test set Inkling 2 Mini (`ink2`, 256k) does 81.4 / 170.6 / 167.6 and reads 37.6k tokens of
@@ -80,13 +90,13 @@ about 40 GB of disk.
 
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
-MODEL=q35 bash build.sh                          # Qwen4-35B-A3B's engine, into build-q35/ (the sizes are compiled in)
-bash setup.sh /data/qwen4-35b --model qwen4_35b  # Strata v0.2.9, the model (36 GB), tokenizer, run config
-bash run.sh /data/qwen4-35b                      # OpenAI-compatible API on http://127.0.0.1:8080/v1, loaded in about a minute
+MODEL=q35 bash build.sh                                       # Qwen4-35B-A3B's engine, into build-q35/ (the sizes are compiled in)
+bash setup.sh /data/qwen4-35b-split --model qwen4_35b --engine split  # Strata v0.2.9, the model (36 GB), tokenizer, run config
+bash run.sh /data/qwen4-35b-split                             # OpenAI-compatible API on http://127.0.0.1:8080/v1, in about a minute
 ```
 
 - `build.sh` without `MODEL` still builds the Flash-Next engine into `build/`. The two builds sit side by side.
-- `setup.sh --model qwen4_35b` downloads the two shards from `unsloth/Qwen4-35B-A3B-GGUF` (pinned revision
+- `setup.sh --model qwen4_35b --engine split` downloads the two shards from `unsloth/Qwen4-35B-A3B-GGUF` (pinned revision
   `85a51187`) and checks them against SHA-256. It also:
   - makes the tokenizer folder from the GGUF;
   - teaches Strata's server Qwen4's chat template (`engine-q35/serve_qwen4.py`, below);
@@ -152,6 +162,27 @@ The patch also drops transformers' `{% generation %}` tags, which plain Jinja do
 same. Everything in the patch sits behind the config's `"family": "qwen4"`, so the same Strata checkout still serves
 Flash-Next as before.
 
+### Tool calls and think ends
+
+Three parser rules for Qwen4, behind the same `"family": "qwen4"`, all seen with Qwen4-35B-A3B through OpenCode:
+
+- A declared tool written in another case is that tool, under the declared name. OpenCode declares `bash`, and the model
+  sometimes writes `<function=Bash>`, which v0.2.9 sent back as text and the turn ended. The fold applies only when it
+  names exactly one declared tool. With `bash` and `Bash` both declared, `BASH` is not guessed, and an exact name always
+  wins.
+- A `</think>` right after closing inline code or a code fence ends the thinking. v0.2.9 took it for a quoted tag, so the
+  answer and its tool call stayed in the reasoning and nothing ran (Strata #8084). This is Strata main's rule with
+  Niko1221/Strata#8249 and a fix for a code span that ends in a space.
+- A reply that ends on the first characters of a closing tag (`\n</` after its calls) does not show them as text.
+
+The tests are in `engine-q35/serve_tests/`. Copy them into the taught checkout's `serve/` and run them there:
+
+```bash
+cp engine-q35/serve_tests/test_*.py "$STRATA/serve/"
+(cd "$STRATA" && .venv/bin/python -m unittest serve.test_tool_name_case serve.test_parser_think_end_quotes \
+  serve.test_closing_tag_stub serve.test_parser_other_families)
+```
+
 ## A DFlash 2 drafter beside the MTP layer (`FNX_DFLASH2`, off by default)
 
 `FNX_DFLASH2=<gguf>` in the profile's `env` loads the DFlash2 drafter trained for this model
@@ -206,6 +237,105 @@ blocks are tried before the rules below send it back to the chain. The edits and
   (`FNX_DFLASH2_Q8=0`: a float kernel, 3.7 ms). Half precision would not be faster on a P100: cuBLAS over f16 weights at 8
   rows takes 0.153 ms for a layer's gate | up and 0.125 for its down, the Q8_0 kernel with its quantization 0.144 and 0.116.
 - Not done: `setup.sh` neither downloads the drafter nor writes the two settings; the Flash-Next build has no drafter.
+## The Q8_0 file
+
+Q8_0 (60 GB with its lookup table) does not fit: with the profile below 2,268 of its 10,240 experts wait in RAM. `FNX_CPU_EXPERTS=1` computes a
+window's missing experts on the CPU instead of copying them in, and three additions make that path cheaper here:
+
+- the Q8_0 gate|up rows on the CPU in AVX2 (`gu_chunk_q8`), as Q4_K and Q5_K already were;
+- `FNX_CPU_TAKE1=3` with `FNX_CPU_POST_RR=1`: the hand-off runs in every layer of every window once an expert is in RAM,
+  whether the layer misses one or not. The router's last block now posts the CPU's list (no post kernel, no fork and join
+  on a third stream), and the CPU's rows are taken by extra blocks of the down rows' launch (no wait and scatter launches);
+- `FNX_KEEP_PAGE_CACHE=1`: the files stay in the page cache after a load. Without it a load drops them and the next one
+  reads 37 GB from the disk again (ours is an HDD).
+
+`profile/qwen4-35b-q8_0-256k.template.json` is the profile these were measured with (6 GiB of the experts in RAM by
+`engine/data/expert-routes-qwen4-35b.bin`, tallies of our own requests; 262,144 positions; the lookup table and the token embedding, 22.3 GB, locked in RAM).
+`setup.sh` does not write it yet, and its picture settings are the 4-bit template's,
+untested with this file.
+
+2 x P100 at 150 W a card (two Xeon E5-2696 v3, 16 threads a card), that profile on main (675afa93, built with the
+page-cache switch alone) and with the three, three rounds, interleaved, tok/s:
+
+| | six questions through the server | fresh (12 prompts) | edits, Python / Markdown | reading 38,844 tokens | writing right after it |
+|---|---:|---:|---|---:|---:|
+| main | 112.1 | 106.6 | 219 / 240 | 1,741 | 94.4 |
+| with the three | **120.8** | **116.4** | 223 / 243 | 1,739 | 112.1 |
+
+The same values: the yardstick on the CPU path is byte-identical with `FNX_CPU_TAKE1=3 FNX_CPU_POST_RR=1` and without them,
+for this file and for UD-Q4_K_XL with 2 GiB of its experts in RAM and `FNX_ROWS_W=1` (whose down kernels step aside for a
+launch that carries the CPU's rows).
+
+### UD-Q4_K_XL once a long conversation has taken expert slots
+
+For UD-Q4_K_XL the CPU path needed a decoder for the Q6_K half blocks its down experts are repacked into (`ref_q6_kh`,
+`simd_q6_kh`: the Q6_K decoder's values). Without it the path switched itself off for that file, and an expert whose slot
+the K/V pool had taken was copied in when picked. The 768k profile with `--vram-elastic`, expert slots lent as a long
+conversation takes them (POST /v1/vram; eight greedy prompts of 300 tokens at each step, then `bench.py` at the last one),
+2 x P100 at 150 W, three rounds, interleaved, tok/s:
+
+| experts off the cards | main (675afa93) | with `FNX_CPU_EXPERTS=1 FNX_CPU_POST_RR=1 FNX_CPU_TAKE1=1` |
+|---:|---:|---:|
+| 0 | 156.5 | 158.0 |
+| 1,427 | 136.0 | 138.8 |
+| 2,768 | 108.7 | **127.5** |
+| 2,768, `bench.py` fresh | 109.9 | **118.6** |
+| 2,768, edits Python / Markdown | 172 / 209 | **236 / 264** |
+
+With `FNX_ROWS_W=1` this file's take is `FNX_CPU_TAKE1=1`, not 3 (123.2 at 2,768): a launch that carries the CPU's rows
+keeps the old down kernel. The 768k template does not set the three: whether the path pays depends on the box's CPUs.
+
+## A long conversation's memory from every expert pool, and lending that changes no value
+
+UD-Q4_K_XL's experts sit in three pools by size: layers 0-15 (0.91 MiB a card's half), 16-23 (0.97) and 24-39 (1.10). As a
+conversation grows its K/V pages borrow expert slots (`FNX_ARENA`), but only from the largest pool, so a long conversation
+pushes out experts of layers 24-39 that are still used while colder ones elsewhere stay. And a lent expert, copied in for a
+window or computed on the CPU, added its sums in another order than a resident one: the answers changed with what was lent
+(a long conversation's pages, or the slots the picture encoder takes with `--vram-elastic`).
+
+- `FNX_ARENA_ALL=1`: all three pools are in the card's arena, each coldest first, and the K/V pool borrows the coldest slot
+  a byte of any pool next (a plan made at load). The borrowed pages are no longer one run, so the K/V pool's top is a count
+  and a step's page is looked up; with `--vram-elastic` the encoder's pages go back to the driver a run at a time (a run a
+  pool). Not with `FNX_PF_LEND` or more than one lane.
+- `FNX_ROWS_P2_G1=1`: the experts copied in for a window (phase 2) run on the lanes `FNX_ROWS_G1` gives phases 0 and 1, so a
+  copied-in expert's rows add their parts in a resident one's order.
+- `FNX_CPU_EXACT` now covers Qwen4's down rows (Q5_K, and the Q6_K half blocks the loader repacks), and takes its gate|up
+  lanes from `FNX_ROWS_G1` (4 in the Qwen4 profile, where it assumed `FNX_ROW_G`'s 2). Written by a second machine's session
+  (two P100, one on PCIe x4, a 4-core i7); its tests: `split_cpu_exact_test`, and `split_cpu_exact_gpu_test` against the
+  card's row kernels with `FNX_ROWS_G1=4` and `FNX_ROWS_W=1` (1,843,200 values, 0 differ).
+- `FNX_ARENA_PRELEND_FILE=<file>` (a test): the number in the file is how many borrowed pages are held unused, as a long
+  conversation's would be, read before every window.
+
+The templates leave both off: set `FNX_ARENA_ALL=1 FNX_ROWS_P2_G1=1` in a profile's `env` to use them.
+
+**The same values.** The yardstick (5 texts, 4,995 positions through decode windows) with the two switches is byte-identical
+with nothing lent and with 3,000 borrowed pages held; without them, 3,000 pages held change it. With 4,000 MiB given to the
+driver and taken back before every window (`FNX_VRAM_CHURN=4000`, 320 times, 1.86 GiB a card each time) it stays
+byte-identical. Six greedy answers through the server are the same with nothing given up, with the encoder's 1,623 MiB held
+and with 3,000 pages held (without the switches: three of six change with the pages held). In our own build, with the CPU path
+exact, a real 690,970-token conversation got the same answer with one pool lending and with all three (without the exact
+paths the two answers parted after 49 characters).
+
+**Speed.** The template's profile with `--vram-elastic`, 2 x P100 at 150 W, eight greedy prompts of 300 tokens at each step
+with memory given up as the encoder or a long conversation would take it; three rounds, interleaved, tok/s:
+
+| memory given up | as main does | `FNX_ARENA_ALL=1 FNX_ROWS_P2_G1=1` |
+|---|---:|---:|
+| nothing | 157.5 | 157.6 |
+| the encoder's 1,623 MiB | 135.6 | 137.3 |
+| 1,300 borrowed pages (a conversation about 400k tokens long) | 134.4 | 137.8 |
+| 2,600 (about 650k) | 97.4 | **124.6** |
+| 3,200 (about 760k) | 66.7 | **117.7** |
+
+With every pool lending the K/V pool reaches 1,621,440 positions with the template's 4,096-row prompt chunks, so
+`--max-context 1048576` needs no smaller chunks (1,048,576 needed 1,024-row chunks before, a short read 19 % slower): the
+template with it reaches 1,647,168 positions, and one run of bench.py gave fresh 143.9 tok/s, edits 262 / 282, a
+38,844-token read 1,821 and the answer after it 135.8. In our build a 938,595-token conversation was read at 1,094.5 tok/s
+that way (907 with the 1,024-row chunks).
+
+Copying the lent experts in beat computing them on the CPU exactly on our two Xeons (with 3,200 pages held: copies 131.3,
+the exact CPU path 117.4, the plain fp32 CPU path 140.6 in our build with the drafter). On the 4-core machine the CPU path
+costs more still. With `FNX_CPU_EXPERTS=1` and without `FNX_CPU_EXACT` the answers still change with what is lent.
 
 ## What changed in the engine
 
@@ -224,6 +354,11 @@ blocks are tried before the rules below send it back to the chain. The edits and
 | Switches for debugging: `FNX_DD_SYNC` (unrecorded windows with a sync before each dump point) and `FNX_WARM_PF=0` (no prompt-path warm-up, for compute-sanitizer). | `engine.cu`, `engine_common.cu` |
 
 Flash-Next's build does not change. Every Qwen4 path is behind `FNX_Q35` or a tensor type Flash-Next's files do not have.
+
+On the sm_61 build (`--p5000`) the model's expert types Q4_K, Q5_K, Q6_KH half blocks and IQ4_XS run on the P5000 f32
+kernels (`p5000_pf_gemm.cuh` for the prompt path, `p5000_rows.cuh` for decode); any other type stays on the P100's f16
+kernels (`FNX_P5000_LOG=1` names each fallback once). Their f32 sums round differently from the f16 path and are not
+bit-exact to it. See [GUIDE.md](GUIDE.md#two-quadro-p5000-16-gb).
 
 ### Profile settings that matter
 

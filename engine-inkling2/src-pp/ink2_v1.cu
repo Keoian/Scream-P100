@@ -1399,12 +1399,25 @@ struct Engine {
             k_kv_store<<<(T * KVC + 255) / 256, 256, 0, K.st>>>(K.kcv, K.vcv, K.pos, !L.full, K.kc[slot], K.vc[slot], T, K.q8[slot]);
         }
         if (!bg.empty()) {   // pp7: each conversation's rows over its own cache (its own parts count)
+            // an int8 cache's parts from q8.f0 on by the int8 kernel, as the single path does
             for (const BGroup& b : bg) {
                 const ConvDev& d = *b.d;
-                const int np = L.full ? 2 * b.nparts : std::min(2 * b.nparts, (SWA + MAXT + KC2 - 1) / KC2 + 1);
-                k_attn_dec<64, false><<<dim3(np, NKV_C, b.T), 128, 0, K.st>>>(K.q + (size_t) b.r0 * QC, K.r + (size_t) b.r0 * NH_C * NREL, L.rel_bias,
-                    K.sink + (size_t) b.r0 * NH_C, d.kc[slot], d.vc[slot], K.pos + b.r0, !L.full, K.part, np, d.q8[slot], 0);
-                k_attn_comb<<<dim3(NH_C, b.T), 128, 0, K.st>>>(K.part, np, K.gate + (size_t) b.r0 * QC, K.ao + (size_t) b.r0 * QC, 0);
+                const KV8 q8 = d.q8[slot];
+                const bool q8k = kv8 && L.full, big = q8k && 2 * b.nparts > K.nparts_max;
+                const int np = big ? b.nparts : L.full ? 2 * b.nparts : std::min(2 * b.nparts, (SWA + MAXT + KC2 - 1) / KC2 + 1);
+                const int kcb = big ? 128 : KC2, npf = !q8k ? np : (q8.k || q8.v) ? std::min(np, q8.f0 / kcb) : np;
+                const dim3 g16(npf, NKV_C, b.T), g8(np - npf, NKV_C, b.T);
+                const float *q = K.q + (size_t) b.r0 * QC, *r = K.r + (size_t) b.r0 * NH_C * NREL, *sk = K.sink + (size_t) b.r0 * NH_C;
+                const int* ps = K.pos + b.r0;
+                if (npf > 0) {
+                    if (big) k_attn_dec<128, false><<<g16, 128, 0, K.st>>>(q, r, L.rel_bias, sk, d.kc[slot], d.vc[slot], ps, !L.full, K.part, np, q8, 0);
+                    else k_attn_dec<64, false><<<g16, 128, 0, K.st>>>(q, r, L.rel_bias, sk, d.kc[slot], d.vc[slot], ps, !L.full, K.part, np, q8, 0);
+                }
+                if (np > npf) {
+                    if (big) k_attn_dec<128, true><<<g8, 128, 0, K.st>>>(q, r, L.rel_bias, sk, d.kc[slot], d.vc[slot], ps, !L.full, K.part, np, q8, npf);
+                    else k_attn_dec<64, true><<<g8, 128, 0, K.st>>>(q, r, L.rel_bias, sk, d.kc[slot], d.vc[slot], ps, !L.full, K.part, np, q8, npf);
+                }
+                k_attn_comb<<<dim3(NH_C, b.T), 128, 0, K.st>>>(K.part, np, K.gate + (size_t) b.r0 * QC, K.ao + (size_t) b.r0 * QC, q8k && q8.rot);
             }
         } else if (!attn_old && !stare) {   // p4f: by KV head, 64 keys a block, the 3 query heads together (p5a: any T, grid z)
             const KV8 q8 = K.q8[slot];

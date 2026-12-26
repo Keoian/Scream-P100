@@ -122,29 +122,39 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_KV_PAGES", "FNX_KV_RESERVE_MIB"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is the 27B's: Flash-Next has nothing it sets");
     // the rotary's scaling (choose_rope, src/rope.hpp): the model's own YaRN, FNX_ROPE_SCALE / FNX_YARN_ORIG_CTX, or
-    // both when they agree; set once here, before any graph capture. Positions past what the rotary covers have angles
-    // the model never saw, so a context past that is refused here rather than served
+    // both when they agree; set once here, before any graph capture. By default a context past what the rotary covers
+    // is refused. --rope-scaling none explicitly keeps the GGUF's native frequencies and allows an over-trained context.
     rope_.base = m_.rope_base;
-    long long env_orig = 0;
-    if (std::getenv("FNX_YARN_ORIG_CTX")) {
-        env_orig = env_int("FNX_YARN_ORIG_CTX", 0);
-        if (env_orig <= 0 || env_orig > INT32_MAX)
-            throw std::runtime_error("FNX_YARN_ORIG_CTX: want a trained context length from 1 to " + std::to_string(INT32_MAX) + ", got " +
-                                     std::to_string(env_orig));
-    }
-    const RopeChoice rc = choose_rope(m_.yarn_factor, m_.yarn_orig, m_.ctx_train, std::getenv("FNX_ROPE_SCALE") ? rope_scale() : -1.0, env_orig);
-    if (max_ctx > rc.limit)
-        throw std::runtime_error("context " + std::to_string(max_ctx) + " is past the " + std::to_string(rc.limit) + " the rotary covers (" +
-                                 (rc.S ? "trained " + std::to_string(rc.orig) + " x YaRN " + std::to_string(rc.S)
-                                       : "the model's trained length; FNX_ROPE_SCALE=S (--rope-scale S) covers trained x S") +
-                                 ")");
-    if (rc.S) {
-        rope_ = yarn_rope(m_.rope_base, rc.orig, rc.S, NROT);
-        std::fprintf(stderr, "fnx: rope scaling YaRN x%.4f%s: n_ctx_orig %lld, pairs %.0f..%.0f of %d blended, mscale %.4f\n", rc.S,
-                     rc.from_model ? " (the model's own)" : "", rc.orig, rope_.c_low, rope_.c_high, NROT / 2, rope_.mscale);
-        if (!rc.from_model && max_ctx <= m_.ctx_train)
-            std::fprintf(stderr, "fnx: note: context %d is within the trained %d: the scaling changes every position's rotary "
-                         "and no length needs it\n", max_ctx, m_.ctx_train);
+    RopeChoice rc;
+    if (!m_.rope_none) {
+        long long env_orig = 0;
+        if (std::getenv("FNX_YARN_ORIG_CTX")) {
+            env_orig = env_int("FNX_YARN_ORIG_CTX", 0);
+            if (env_orig <= 0 || env_orig > INT32_MAX)
+                throw std::runtime_error("FNX_YARN_ORIG_CTX: want a trained context length from 1 to " + std::to_string(INT32_MAX) + ", got " +
+                                         std::to_string(env_orig));
+        }
+        rc = choose_rope(m_.yarn_factor, m_.yarn_orig, m_.ctx_train, std::getenv("FNX_ROPE_SCALE") ? rope_scale() : -1.0, env_orig);
+        if (max_ctx > rc.limit)
+            throw std::runtime_error("context " + std::to_string(max_ctx) + " is past the " + std::to_string(rc.limit) + " the rotary covers (" +
+                                     (rc.S ? "trained " + std::to_string(rc.orig) + " x YaRN " + std::to_string(rc.S)
+                                           : "the model's trained length; FNX_ROPE_SCALE=S (--rope-scale S) covers trained x S") +
+                                     ")");
+        if (rc.S) {
+            rope_ = yarn_rope(m_.rope_base, rc.orig, rc.S, NROT);
+            std::fprintf(stderr, "fnx: rope scaling YaRN x%.4f%s: n_ctx_orig %lld, pairs %.0f..%.0f of %d blended, mscale %.4f\n", rc.S,
+                         rc.from_model ? " (the model's own)" : "", rc.orig, rope_.c_low, rope_.c_high, NROT / 2, rope_.mscale);
+            if (!rc.from_model && max_ctx <= m_.ctx_train)
+                std::fprintf(stderr, "fnx: note: context %d is within the trained %d: the scaling changes every position's rotary "
+                             "and no length needs it\n", max_ctx, m_.ctx_train);
+        }
+    } else {
+        std::fprintf(stderr, "fnx: rope scaling disabled (--rope-scaling none); using native frequencies\n");
+        const int trained = m_.yarn_orig ? m_.yarn_orig : m_.ctx_train;
+        if (max_ctx > trained)
+            std::fprintf(stderr, "fnx: WARNING: max-context %d exceeds the trained %d; native RoPE continues without interpolation, "
+                                 "so positions past the trained range are out of distribution\n",
+                         max_ctx, trained);
     }
     const long long pf_rows = env_int("FNX_PF_ROWS", pf_c_);
     if (pf_rows < MAXT || pf_rows > 8192 || pf_rows % MAXT)
@@ -159,7 +169,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // and the extra lanes' blocks. Int8 rows: the context's pages as many as fit in their f16 bytes (the smallest ratio
     // of the cards': every card has the same pages)
     int ctx_pages = max_ctx / KVP_POS + 2;
-    if (kv_q8()) {
+    // FNX_KV_CTX_EXACT=1: int8 pages for exactly the context, not as many as fit in its f16 bytes; with one
+    // lane the rest of those pages is never used (a request cannot pass --max-context), so the VRAM goes to a longer context
+    if (kv_q8() && !env_flag("FNX_KV_CTX_EXACT")) {
         double ratio = 1e9;
         for (int cc = 0; cc < NCARD; ++cc) ratio = std::min(ratio, (double) kvp_page(cc, false) / kvp_page(cc, true));
         ctx_pages = (int) (ctx_pages * ratio);
@@ -1504,6 +1516,12 @@ std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const {
     for (int l : lanes) k.push_back(cb_[0]->lanes[(size_t) l].mrope != nullptr);
     k.push_back(cache_live());
     k.push_back(noc_gen());   // FNX_NOC_FILE: a new mode, new graphs
+    // FNX_QSA_SEL=2: the windows reach the chunk path's depth (a graph a side; without the switch always 0, the key as before)
+    bool deep = false;
+    if (qsa_sel_mode() == 2)
+        for (int l : lanes) deep = deep || (l == cur_ ? pos_ : lanes_[(size_t) l].pos) + MAXT >= qsa_deep_min_pos();
+    qsa_set_deep(deep);
+    k.push_back(deep ? 1 : 0);
     return k;
 }
 

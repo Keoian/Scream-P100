@@ -11,12 +11,18 @@
 | `engine/p100_compat.h`, `engine/src/p100_*`, the changes to the other files | ours | MIT (ours) |
 | `CMakeLists.txt`, `build.sh`, `setup.sh`, `run.sh`, `scripts/`, `profile/`, `bench/`, `docs/`, `history/` | ours; `bench/bench.py` reads its texts from a Strata checkout at run time | MIT (ours) |
 | `engine-32g/` | ours: the low-RAM engine's four patches and `ssd.hpp` (the 32 GB and 64 GB modes), which `build.sh --32g` applies to a copy of `engine/` | MIT (ours) |
+| `engine-q4e/` | ours, written from scratch: q4e, the engine for Qwen4-35B-A3B and several conversations at once (its CUDA kernels, GGUF reader and engine line protocol). It holds no Strata or sFNX code; the model's math follows llama.cpp's `src/models/qwen4exp.cpp`, written from its description | MIT (ours) |
+| `engine-4x/` (a proof of concept, run on three machines by their owners) | ours: the 4-card engine's patches, `cuda_peer.hpp` (from `engine/src/hip/peer.h`, Strata's), its profiles and tools, which `build.sh --4x` applies to a copy of `engine/`; `tail_patch.py` is Kenzu's change from github.com/Kenzu/qwen3.8-flash-next-2x-p100 (branch `x99-p100`, commit `c43e4b8`); `ff64_patch.py`, `prompt_peer_patch.py` and `FNX_PEER_IOMMU_TRUST` in `cuda_peer.hpp` are KaneQuah's (pull requests #2 and #3 on this repository) | MIT (ours; Kenzu's change under this repository's MIT license, as their fork; KaneQuah's contributed under it) |
+| `engine-ds4/` (test build) | ours, written from scratch: the engine and server for DeepSeek V4 Flash and V4.1 Flash. `src/q4e_serve.*` and `src/gguf_min.*` come from our `engine-q4e/`; the models' math follows llama.cpp's `src/models/deepseek4.cpp`, `deepseek41.cpp` and `dspark.cpp`; `src/ds4_tables.h` holds ggml's IQ2_XS and IQ3_XXS codebooks and `src/ds41_tables.h` its IQ1, IQ2_XXS and IQ2_S ones, from `ggml/src/ggml-common.h`; `serve/ds4_tok.cpp` and `ref/ref_dump.cpp` link llama.cpp as a library | MIT (ours); the codebooks MIT, The ggml authors, [third_party/ggml/LICENSE](third_party/ggml/LICENSE) |
+| `engine-m5n/` | ours, written from scratch: m5n, the engine and server for Mistral 5 Nano. `src/q4e_serve.*`, `src/gguf_min.*` and `src/m5n_power.hpp` come from our `engine-q4e/`; the model's math follows llama.cpp's `src/models/nemochonk.cpp`, written from its description; `serve/m5n_tok.cpp` and `ref/ref_dump.cpp` link llama.cpp (MIT) as a library | MIT (ours) |
+| `engine-hy41/` (test build) | ours, written from scratch: the engine and server for Tencent's Hy4.1 flash. `src/q4e_serve.*`, `src/gguf_min.*` and `src/hy41_power.hpp` come from our `engine-q4e/`; the model's math, its picture encoder's too, follows its configuration and weights and is checked with our own NumPy implementation; the 16 levels of IQ4_NL (the Engram table's type) are ggml's | MIT (ours); the IQ4_NL levels MIT, The ggml authors, [third_party/ggml/LICENSE](third_party/ggml/LICENSE) |
+| `engine-mg/serve/monitor.html` | ours, except the Outfit font embedded as base64 (the Outfit Project Authors) and `spark()` with the sampler's rules from Strata's `serve/telemetry.py` / `serve/web/app.js` | OFL-1.1, [third_party/outfit/OFL.txt](third_party/outfit/OFL.txt); Strata MIT, [LICENSE](LICENSE) |
 
 [docs/PROVENANCE.md](docs/PROVENANCE.md) says for every file in `engine/` whether it is Strata's unchanged, Strata's
 modified, or new, with its SHA-256. [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) is every change against
 Strata v0.2.10's `src/split/`. The paths in sFNX's `NOTICE.md` (`src/split/...`) are `engine/...` here.
 
-Not included and not redistributed: the model files (ISTA-DASLab's and Unsloth's GGUF, Edge0's Edge0-145B files under the Edge0
+Not included and not redistributed: the model files (Tencent's Hy4.1 flash under the Tencent Hy license, ISTA-DASLab's and Unsloth's GGUF, Edge0's Edge0-145B files under the Edge0
 Community Model License 1.0, Qwen's checkpoint for the MTP layer), Strata's server and tools, and llama.cpp (`build.sh` fetches
 the headers it needs). `setup.sh` downloads the model files from their own repositories; their licenses are theirs.
 
@@ -25,4 +31,6 @@ llama.cpp fork (commit `99eb48176d`); a host thread per card that copies missing
 (`FNX_P100_DMA`) from DeepInfer; the inline-assembly register constraint in `fnx_dp4a_vmad` from Strata PR #4274; the
 expert pool floor from Strata 0.2.12 (commit `20885f7a`); `FNX_PF_TAIL_MIB=4096` for UD-Q4_K_XL from a tester's recipe for that file;
 the MTP draft layer's source normalised per stream (`FNX_MTP_NORM_STREAMS`) from the notes of the Colibri engine
-(JustVugg/colibri, Apache-2.0: its `docs/qwen38.md`, `Q38_MTP_WIRING=b`), the idea only, none of its code.
+(JustVugg/colibri, Apache-2.0: its `docs/qwen38.md`, `Q38_MTP_WIRING=b`), the idea only, none of its code; the thread layout of
+q4e's `k_pf_qsa2` (q in registers, 8 heads x 4 dims of sums a thread, the next rows loaded while a step is used) from `k_qsa_attend_c`
+in JahadTK's Project Neo (https://github.com/JahadTK/Project-Neo, `attnc.cu`, MIT), the layout only, written anew for q4e's data.

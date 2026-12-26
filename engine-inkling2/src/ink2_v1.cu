@@ -3905,7 +3905,7 @@ static unsigned long long fnv_row(unsigned long long h, const float* row) {
 }
 static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::vector<int>& stop, int eos, int lookup = 0, int mtp = 0,
                     const std::function<bool(const int*, int)>* on_out = nullptr, const std::vector<int>* hints = nullptr,
-                    const std::function<bool()>* cancelled = nullptr) {
+                    const std::function<bool()>* cancelled = nullptr, const std::function<void(const Gen&)>* on_read = nullptr) {
     Gen g;
     e.want_logits = true;   // p47
     size_t sent = 0;
@@ -4012,6 +4012,7 @@ static Gen generate(Engine& e, const std::vector<int>& tok, int max, const std::
         for (int i = 0; i < NVU; ++i) h = (h ^ w[i]) * 1099511628211ULL;
         g.lh = h;
     }
+    if (on_read) (*on_read)(g);   // p85: the read's numbers before the first token
     const double t1 = now_s();
     for (int b : g_ban)   // p79: the server's bans on the reply's first token (after the row's hash)
         if (b >= 0 && b < NVU) e.h_logits[b] = -INFINITY;
@@ -4184,6 +4185,14 @@ static int serve(Engine& e, const std::string& path, int eos) {
                 l += "]}\n";
                 return write(c, l.data(), l.size()) == (ssize_t) l.size();
             };
+            // p85 (issue #45): {"read": {...}} first, with what the final line says of the read: a reply the server cuts (a loop, the
+            // reasoning's budget, the answer reserve) gets no final line, and its cached count was 0
+            const std::function<void(const Gen&)> read_line = [&](const Gen& g) {
+                char l[200];
+                const int n = std::snprintf(l, sizeof l, "{\"read\": {\"cached\": %d, \"read_s\": %.4f, \"back\": %d, \"ckpts\": %zu}}\n",
+                                            g.cached, g.read_s, g.back, e.ckpts.size());
+                (void) !write(c, l, (size_t) n);
+            };
             const bool streaming = json_int(req, "stream", 0) != 0;
             if (json_int(req, "forget", 0)) {   // p21b (tests): no conversation on the cards or in RAM
                 e.reset();
@@ -4202,7 +4211,8 @@ static int serve(Engine& e, const std::string& path, int eos) {
             std::vector<int> hints;   // p21: where the prompt's messages start
             for (long long x : json_ints(req, "ckpt")) hints.push_back((int) x);
             Gen g = generate(e, tok, max, stop, json_int(req, "noeos", 0) ? -1 : eos, (int) json_int(req, "lookup", 0),
-                             (int) json_int(req, "mtp", 0), streaming ? &out_line : nullptr, &hints, &cancelled);   // noeos: a fixed length
+                             (int) json_int(req, "mtp", 0), streaming ? &out_line : nullptr, &hints, &cancelled,
+                             streaming ? &read_line : nullptr);   // noeos: a fixed length
             rep = "{\"tokens\": [";
             for (size_t i = 0; i < g.out.size(); ++i) rep += (i ? ", " : "") + std::to_string(g.out[i]);
             char hd[640];
