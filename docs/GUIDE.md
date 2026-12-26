@@ -110,9 +110,16 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   row kernel (silently unless `FNX_P5000_LOG=1`). A token costs f32 FMAs instead of half2 ones and the weights are not
   rounded to f16, so its rounding differs from the f16 path: not bit-exact (`FNX_P5000_PF=0 FNX_P5000_ROWS=0` is the f16
   reference path, still f32 in the dense prompt products). `FNX_P5000_ROWS=0` (separate from `FNX_P5000_PF`) puts the
-  P100's f16 row kernel back (much slower here). Gate|up of a window of up to 4 rows spreads five lanes over a row's
+  P100's f16 row kernel back (much slower here). The gate|up and down rows of a window spread lanes over a row's
   chunks (`FNX_P5000_LPR`, default 5; 1 off): a row a lane would give 640 rows five blocks, too few warps to hide the
-  loads.
+  loads. A row whose chunks do not divide by 5 but do divide by 8, 4 or 2 — Qwen4-35B-A3B's gate|up rows, 2,048 values,
+  eight chunks of 256, and a card's down row, 256 values, two chunks of 128 — takes that many lanes instead of one,
+  one chunk a lane, and lane 0 adds the parts in chunk order. Each lane rounds its own chunk before the add, so a split
+  row's sum is not the single-lane kernel's bit for bit, and at temperature 0 the text can differ from one load to the
+  next: the draft length comes from measured round times (`FNX_DRAFT_COST_LIVE`, on by default), so the window sizes a
+  load runs are not the next load's. The window's shared memory caps the lane count (a GP100/GP102
+  block gets 48 KB): an eight-token window runs 4 lanes, a 12- or 16-token one falls back to the single-lane kernel,
+  and a two-chunk row splits only up to eight rows.
 - **Everything else stays the P100's kernels.** The attention (prompt, and decode with the profile's `FNX_P100_ATTN_DEC=1`)
   and the dense matrices run the f32/int8 P100 kernels on any sm < 70 build. The sm_60 kernels and the P100 build's bits
   are unchanged: `--p5000` adds sm_61 paths instead of editing the sm_60 ones.
