@@ -106,6 +106,19 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **26 Dec 2026:** 🔧 **A repair of `tools/sassfix.py`: rebuild the engines that use it** (SentientSun, [#103](https://github.com/Megla123/Scream-P100/issues/103)). On sm_60 `HFMA2` and `HADD2` can read their sources many cycles after issue
+  and say so with a barrier; the tool did not wait for it. A checker of our own found 2,432 such writes in q4e, 1,315 in m5n, 4,844 in mg and 3,776 in hy41, and none after the repair. A register that ptxas itself uses against the rule is now left
+  alone, so most of the savings stay (m5n: 7,905 bank conflicts in its `HFMA2` kernels, 7,843 before). At 125 W the repaired m5n (33,584 tokens and 64 written) and q4e (13 prompts of 33 to 137,446 tokens, 48 written each) give the same bits as before.
+  mg and hy41 have not run with it on the cards yet.
+  - **q4e with several conversations and a Q8_0 draft head** (canusorn, [#105](https://github.com/Megla123/Scream-P100/issues/105)): the engine took such a head for no drafter when it built its graphs, and ended at the first request.
+  - **`READ_POWER`:** an engine killed during a long read left the cards at the higher limit, and another engine started after it took that for the owner's wish. All four engines now share one marker file, so any of them sets the old limit again.
+- **26 Dec 2026:** 🤝 **Seven contributions merged.**
+  - **engine-ds4 without P2P** (dexmac221, [#96](https://github.com/Megla123/Scream-P100/pull/96), [#97](https://github.com/Megla123/Scream-P100/pull/97), [#99](https://github.com/Megla123/Scream-P100/pull/99)), measured on an RTX 4070 and an RTX 3060:
+    the windows' exchange through page-locked RAM 27.8 -> 30.8 tok/s, the Engram rows read while the window runs 4 % more on text that is not in RAM, the Q5_K matrices at 6 bits a weight (`DS4_Q5`, off on sm_60) 31.8 -> 35.4. `DS4_ENGRAM_READERS=0` no longer stalls.
+  - **engine-ds4 keeps several conversations** (dexmac221, [#102](https://github.com/Megla123/Scream-P100/pull/102)): a conversation of 79,771 tokens goes on after 0.92 s when others came in between, instead of about 108 s. We compiled all four for sm_60 and have not run them.
+  - **P40 lanes for the 2,048-value rows** (spamferkel, [#91](https://github.com/Megla123/Scream-P100/pull/91)), sm_61 only. With ECC off the same cards write 14.7 % faster.
+  - **q4e parks a prompt at its checkpoint** (mdepa91, [#95](https://github.com/Megla123/Scream-P100/pull/95)) when slot 0 loses it before its first token. On our cards a prompt of 60,030 tokens came back in 0.8 s; reading it had taken 30.9 s.
+  - **A time limit for `mg_vis`** (Neon-Pumpkin, [#104](https://github.com/Megla123/Scream-P100/pull/104)): an encoder that hangs is stopped and starts again with the next picture.
 - **25 Dec 2026:** 🤝 **Two contributions merged.**
   - **A monitor page for Muse Glimmer 1.5** (Neon-Pumpkin, [#89](https://github.com/Megla123/Scream-P100/pull/89)): `/` and `/monitor` of `mg_server.py` show the model's state, both speeds, the context in
     use and the disks, once a second; `--no-webui` turns it all off. The replies' `timings` now report the real draft counts. Tested by us with a stand-in engine, not with the real model.

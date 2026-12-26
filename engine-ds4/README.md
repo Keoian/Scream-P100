@@ -140,6 +140,8 @@ The server sees from the file which model it is, and speaks its template and its
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
 - **128 GB of RAM.** 93 GB of it is page-locked for the experts, so 96 GB is not enough. The engine
   checks this first and stops with a message.
+- **Look at `CmaFree` in `/proc/meminfo` if RAM is short.** That memory counts as free, but it cannot be page-locked. On Ubuntu's kernel `7.3.0-1003-nvidia` it was about 18 GB, held for Kexec
+  HandOver. The kernel parameter `kho=off`, and no memory set aside for `kdump`, gave 22.5 GB back on a machine with 128 GB (sbendhiba, [#101](https://github.com/Megla123/Scream-P100/issues/101)).
 - Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), cmake, Python 3 with `jinja2`, 101 GB of disk.
 - **A CPU with AVX-512 and VNNI** for the CPU's share. Without them the engine leaves everything to the cards: the same quality, but slower
   (an early build wrote 19 tok/s that way on two P100). `build.sh` looks at the processor it runs on and leaves the CPU's code out if it cannot run there; to build for another
