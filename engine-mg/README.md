@@ -211,6 +211,11 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
   With the 22 Dec evening kernels a first build took 13 minutes on our PC, most of it in nvcc.
 - A warning for whoever wants to reuse the idea: memory, conversion and special-function instructions read their registers late. An
   early version of the tool did not know that, and its builds gave results that changed from run to run, while short tests passed.
+- **Builds from before 26 December 2026:** please rebuild. `HFMA2` and `HADD2` read their registers late as well when they carry a barrier, and the tool
+  did not wait for it, so a new value could overwrite a source still to be read. SentientSun found it by reading the code
+  ([issue 103](https://github.com/Megla123/Scream-P100/issues/103)) and sent the repair and a second, independent check of the finished
+  registers (`tools/sassfix_hazards.py`). We had never seen a wrong answer from it, but there was no guarantee. The repair costs some of the gain: over this
+  engine's 28 kernels 13,559 conflicts now become 3,484 (2,834 before).
 
 ## Serving (`serve/`)
 
