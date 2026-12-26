@@ -3622,10 +3622,21 @@ struct Engine {
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
     // soft (17 Dec): a conversation the next prompt goes on from up to 90 % or more of it (a turn cut at the thinking budget and sent
     // again with a wrap-up, a tool call written again): parked only into room older forms of it leave, never at another's cost
-    void park_slot(int s, bool at_ckpt = false, bool soft = false) {
+    // whole: parked whole whatever the checkpoint (read_through_slot0 looks it up again by all its tokens)
+    void park_slot(int s, bool at_ckpt = false, bool soft = false, bool whole = false) {
         const long guard = park_guard;   // (one park_slot only, whatever it does)
         park_guard = -1;
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
+        // a read prompt (23 Dec): slot 0 parked right after a prompt read, before a token was written (its checkpoint is the
+        // prompt's last token but one), is parked as at_ckpt: the same prompt comes back when its request lost slot 0 to another
+        // conversation between the read and the first token (a BGEN refused, the request tried again).
+        // Parked whole, it was as long as the prompt, and park_find's "n - 1 tokens at most" passed it over: 234,341 tokens read
+        // again whole, 130 s, with the conversation in the pool. It keeps the usual parking's right to throw out the oldest (a
+        // whole conversation's, not a prompt park's), and it is a whole conversation's park in the pool too: when the reply is
+        // parked whole after it, it goes as an older form of that, not the oldest other conversation. Q4E_PARK_READ_CKPT=0: as before
+        static const bool rck = [] { const char* e = std::getenv("Q4E_PARK_READ_CKPT"); return !(e && std::string(e) == "0"); }();
+        const bool read_ck = rck && !whole && !at_ckpt && s == 0 && ck_pos > 0 && ck_pos + 1 == (int) hist.size() && !k[0].slots.empty();
+        if (read_ck) at_ckpt = true;
         if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
         const int npos = (int) h.size();
@@ -3683,7 +3694,7 @@ struct Engine {
             // with a small pool, the prompt park of the turn a swap had brought in threw out the conversation the swap had just
             // parked, and that agent's next turn was read whole (Q4E_PARK_PROMPT_EVICT=1: as before)
             static const bool pevict = [] { const char* e = std::getenv("Q4E_PARK_PROMPT_EVICT"); return e && std::string(e) == "1"; }();
-            if (o < 0 && ((!at_ckpt && !soft) || pevict)) o = pick(false);
+            if (o < 0 && (((!at_ckpt || read_ck) && !soft) || pevict)) o = pick(false);
             if (o < 0) break;
             std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
                          family(park[(size_t) o]) ? "an older form of the one parked now" : "the oldest");
@@ -3692,7 +3703,7 @@ struct Engine {
         }
         if (off == SIZE_MAX) return;
         Parked p;
-        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt;
+        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt && !read_ck;
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             p.h[kc.c] = park_pool[kc.c] + off;
@@ -4948,7 +4959,7 @@ class Served : public ServeEngine {
         const int q = owner[0];
         const std::vector<int> mine = en.hist;
         if (en.park_bytes(0, (int) mine.size()) > Engine::park_cap() / 2) return -2;   // (the prompt's own parking needs room too)
-        en.park_slot(0);
+        en.park_slot(0, false, false, true);   // whole: park_exact below needs all its tokens
         int pa = en.park_exact(mine);
         if (pa < 0) return -2;
         en.park_pin(pa, true);

@@ -489,6 +489,7 @@ the P100's kernels and bits.
 | `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
+| `Q4E_PARK_READ_CKPT` | 1 | (23 Dec) 0: a longer prompt slot 0 loses between its read and its first token is parked whole, as before, and read again whole ([below](#parked-conversations)) |
 | `Q4E_PICK_TOP` | 1 | (22 Dec) 0: a sampled or biased pick reads its whole row of logits on the host, as before, instead of the cards' candidates ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)); the same tokens |
 | `Q4E_FIX_DRAFTS` | 1 | (22 Dec) 0: after a sampled token other than the row's greedy one the MTP layer's pair is not read again with it, as before; the same tokens |
 | `Q4E_DFLASH2` | none | a DFlash 2 drafter's Q8_0 GGUF beside the MTP layer (P100 build; [below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): not recommended for this engine as it is |
@@ -694,7 +695,10 @@ over a slot's conversation, the slot's state is copied to a pool of page-locked 
 (`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
 a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
 shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768) are parked as
-read, at their checkpoint, so the same prompt sent again reads only its last token. When no gap fits, the pool is
+read, at their checkpoint, so the same prompt sent again reads only its last token. A longer prompt is parked so too when
+slot 0 is parked right after reading it, before its first token (23 Dec: a request that lost slot 0 there and was sent again
+found its conversation parked whole, as long as the prompt, which a prompt cannot go on from, and read 230,245 of its
+234,341 tokens again, 130 s; `Q4E_PARK_READ_CKPT=0`: as before). When no gap fits, the pool is
 compacted if the room is there in all; when it is not, a conversation's older forms go first, then the oldest, whatever
 its size (since 11 Dec: "Two agents' long conversations parked" above; before, the pool was first fit, oldest out). What a
 conversation costs parked is about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved
