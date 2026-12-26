@@ -1264,6 +1264,8 @@ struct Engine {
     int eg_bank = 0;                          // the running chunk's
     void eg_open(const std::string& k, int n) {
         etab = &g.t("per_layer_token_embd.weight"), ne = n;
+        if (ne > 2) throw std::runtime_error("ds4: more than two Engram layers");
+        for (auto& x : ew.got) x.store(0);
         emul = g.ua(k + "ple.layer_multipliers"), eoff = g.ua(k + "ple.head_offsets"), epri = g.ua(k + "ple.head_vocab_sizes"), emap = g.ia(k + "engram.token_map");
         const int64_t pad = g.i(k + "engram.pad_token_id");
         if (etab->type != q4e::G_IQ4_NL || etab->ne[0] != EGD || emul.size() != (size_t) ne * 4 || eoff.size() != (size_t) ne * EGR || epri.size() != eoff.size() || pad >= (int64_t) emap.size()) throw std::runtime_error("ds4: the Engram table is not as expected");
@@ -1279,7 +1281,8 @@ struct Engine {
                 for (int r = 0; r < EGR; ++r) std::memcpy(bank(t.b) + (((size_t) t.e * ecap + (size_t) k) * EGR + (size_t) r) * EGB, at[r], EGB);
             }
         };
-        for (int i = a.chunk > 0 ? env_i("DS4_ENGRAM_READERS", 96) : 0; i > 0; --i) io.th.emplace_back([this] { io.loop(); });
+        ew.th = std::thread([this] { eg_loop(); });
+        for (int i = a.chunk > 0 ? std::max(1, env_i("DS4_ENGRAM_READERS", 96)) : 0; i > 0; --i) io.th.emplace_back([this] { io.loop(); });
         const uintptr_t lo = (uintptr_t) etab->data & ~(uintptr_t) 4095;
         madvise((void*) lo, (uintptr_t) etab->data + etab->nbytes - lo, MADV_RANDOM);
     }
@@ -1337,25 +1340,61 @@ struct Engine {
         const int nb = (K.T + EgIo::B - 1) / EgIo::B;
         for (int i = t0 / EgIo::B; i <= (t1 - 1) / EgIo::B; ++i) while (!K.got[(size_t) (e * nb + i)].load(std::memory_order_acquire)) doze();
     }
-    // the rows of the tokens ids[t0 .. t1), which follow toks: the kernel fetches the pages it lacks many at a time, then they are copied
-    void eg_rows(const int* ids, int T) {
-        const int p0 = (int) toks.size();
-        const uint8_t* at[TW * 2 * EGR];
-        if (ne > 2) throw std::runtime_error("ds4: more than two Engram layers");
-        size_t i = 0;
-        for (int t = 0; t < T; ++t) {
-            int64_t c[4];   // [3]: the token itself
-            for (int k = 0; k < 4; ++k) { const int p = p0 + t - k; c[3 - k] = p < 0 ? -1 : eg_id(p < p0 ? toks[(size_t) p] : ids[p - p0]); }
-            for (int e = 0; e < ne; ++e, i += EGR) eg_at(c + 3, e, at + i);
+    // A window's rows are read by a thread of their own while the cards work, the first Engram layer's first: a layer waits for its own only
+    struct EgWin {
+        const uint8_t* at[2][TW * EGR];
+        std::atomic<int> got[2];              // the last window whose rows are there
+        int T = 0, seq = 0;
+        bool quit = false;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread th;
+        ~EgWin() {
+            { std::lock_guard<std::mutex> l(mu); quit = true; }
+            cv.notify_all();
+            if (th.joinable()) th.join();
         }
-        const size_t n = i;
-        for (i = 0; i < n; ++i) {
-            const uint8_t* p = at[i];
+    } ew;
+    bool eg_ahead = env_i("DS4_EG_AHEAD", 1) != 0;
+    // a layer's rows: the kernel fetches the pages it lacks many at a time, then they are copied
+    void eg_copy(int e) {
+        const int n = ew.T * EGR;
+        for (int i = 0; i < n; ++i) {
+            const uint8_t* p = ew.at[e][i];
             const uintptr_t lo = (uintptr_t) p & ~(uintptr_t) 4095;
             madvise((void*) lo, (uintptr_t) p + EGB - lo, MADV_WILLNEED);
         }
-        i = 0;
-        for (int t = 0; t < T; ++t) for (int e = 0; e < ne; ++e) for (int r = 0; r < EGR; ++r) std::memcpy(bank(2) + (size_t) ((e * TW + t) * EGR + r) * EGB, at[i++], EGB);
+        for (int i = 0; i < n; ++i) std::memcpy(bank(2) + (size_t) (e * TW * EGR + i) * EGB, ew.at[e][i], EGB);
+        ew.got[e].store(ew.seq, std::memory_order_release);
+    }
+    void eg_loop() {
+        int done = 0;
+        std::unique_lock<std::mutex> l(ew.mu);
+        for (;;) {
+            ew.cv.wait(l, [&] { return ew.quit || ew.seq != done; });
+            if (ew.quit) return;
+            done = ew.seq, l.unlock();
+            for (int e = 0; e < ne; ++e) eg_copy(e);
+            l.lock();
+        }
+    }
+    void eg_have(int e) const { while (ew.got[e].load(std::memory_order_acquire) != ew.seq) doze(); }
+    // the rows of the tokens ids[t0 .. t1), which follow toks
+    void eg_rows(const int* ids, int T) {
+        const int p0 = (int) toks.size();
+        for (int e = 0; e < ne; ++e) eg_have(e);   // (a window that failed may have left its thread at work)
+        for (int t = 0; t < T; ++t) {
+            int64_t c[4];   // [3]: the token itself
+            for (int k = 0; k < 4; ++k) { const int p = p0 + t - k; c[3 - k] = p < 0 ? -1 : eg_id(p < p0 ? toks[(size_t) p] : ids[p - p0]); }
+            for (int e = 0; e < ne; ++e) eg_at(c + 3, e, ew.at[e] + t * EGR);
+        }
+        {
+            std::lock_guard<std::mutex> l(ew.mu);
+            ew.T = T;
+            if (!eg_ahead) { for (int e = 0; e < ne; ++e) eg_copy(e); return; }
+            ++ew.seq;
+        }
+        ew.cv.notify_all();
     }
     void eg_fetch(const int* ids, int T, int more = -1) {   // more < 0: a window's
         if (!ne) return;
@@ -1378,6 +1417,7 @@ struct Engine {
     }
     void engram(Card& K, const Layer& L, int T) {   // a window's
         float *x = K.ey, *kv = K.ey + (size_t) T * EGW;
+        eg_have(L.eg);
         k_eg_rows41<<<T, EGR * 8, 0, K.s>>>(bank(2) + (size_t) (L.eg * TW) * EGR * EGB, x);
         mvq(K, L.ekv, x, EGW, kv, 5 * N, T);
         k_engram41<<<T, BN, 0, K.s>>>(kv, L.egate, K.st, K.rs, eps);
@@ -3573,12 +3613,18 @@ int main(int argc, char** argv) {
             E.prune = (int) num("prune", 1), E.split_min = (int) num("split", env_i("DS4_PF_SPLIT", 1024));
             E.fetchers = (int) num("fetch", 16), E.cpub_ms = (float) num("cpub", 0.010);
             if (E.cpub && r.count("pthreads")) E.cpub->use((int) num("pthreads", 9));
+#ifdef DS41
+            E.eg_ahead = num("eg", env_i("DS4_EG_AHEAD", 1)) != 0;
+#endif
             if (num("cold", 0) != 0) {
                 E.forget_slots();
 #ifdef DS41
                 E.eg_forget();
 #endif
             }
+#ifdef DS41
+            else if (num("egcold", 0) != 0) E.eg_forget();   // only the Engram rows: a text never seen before, with warm slots
+#endif
             for (Card& K : E.cards) K.prof = num("prof", env_i("DS4_PROF", 0)) != 0;
             std::vector<int> ids;
             const std::string tok = str("tok", a.tokens);
