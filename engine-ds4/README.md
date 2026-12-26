@@ -133,6 +133,8 @@ The server sees from the file which model it is, and speaks its template and its
   95 % of the head's first drafts stand, but a window of two tokens takes ~40 % longer than one (the second brings its own experts), so one draft a window is about best.
 - **Going back** in a conversation: the compressed rows only grow, the short rings come from a copy in host memory, one a chunk (`DS4_CHUNK=8192`:
   3 to 4 % slower reading, twice as many places to go back to).
+- **Another conversation in between**: the one the cards hold is parked in RAM (its compressed rows, V4.1: 3.1 KB a token, and up to six copies of the short
+  rings) and comes back with its next turn, byte for byte (`DS4_PARK_MIB`).
 
 ## What it needs
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
@@ -207,6 +209,7 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_EG_AHEAD` | 1 | V4.1: a window's Engram rows are read by a thread while the cards work, each layer waits for its own only; 0: before the window |
 | `DS4_LOOKUP` | 3 | drafts from the conversation itself (server; 0: none) |
 | `DS4_CHUNK` / `DS4_CHUNK_MIN` | 16384 / 32 | a prompt's chunks; shorter reads go in windows of 4 |
+| `DS4_PARK_MIB` / `DS4_PARK_FREE` / `DS4_PARK_MIN` | 4096 / 6144 / 512 | RAM for conversations that another one interrupted (0: none); RAM that this leaves free, in MiB; the shortest prompt worth keeping |
 | `DS4_HEAT` / `DS4_HEAT_KEEP` | `~/.cache/ds4/heat.bin` (server) / 0 | how often each expert was missed; 1: only read |
 | `DS4_RAM_PROBE` / `DS4_RAM_KEEP_GB` | 1 / 10 | the experts in RAM by its speed; what the probing leaves free |
 | `DS4_RAM_LEAVE_GB` | 6 | the engine does not start when less than this would stay free beside its experts |
@@ -274,13 +277,13 @@ instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 token
 `nvidia-smi` meanwhile takes that for a fault. The engine works in 256 MB blocks with pauses, on every way out.
 
 ## Not there yet
-- One conversation at a time. Another chat in between throws the first one's state out, and it is read again.
+- One conversation at a time: the others wait in RAM, or are read again.
 - No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run, V4 on two P100 only.
 - Right after a long prompt writing starts ~10 % slower: its buffers took the place of 1,300 experts, which come back as they are used.
 
 ## Tests
 - `ref/ref_dump.cpp` (llama.cpp's logits) and `tools/cmp.cpp`: the table above. `tools/make_tiny.cpp`: a small synthetic model with every tensor type.
-- `serve/test_engine.py`: replies, going on, going back, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls.
+- `serve/test_engine.py`: replies, going on, going back, a conversation interrupted by others, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls.
 - `serve/test_http.py`: the server on the real model: arithmetic, a reply in another language, code that runs, a second turn, thinking, a tool call and its result,
   streaming, a client that leaves, a fact in 19,806 tokens (read at 913 tok/s). All passed on 23 Dec 2026 with the draft head on, and with V4.1 Flash and its drafter.
 - `bench/mb_*.cu`, `bench/cpu_*.cpp`: the parts one by one, each with its build line or `-Isrc`.
