@@ -3356,6 +3356,7 @@ struct Engine {
     void mtp_back(int n) {   // the conversation ends at n now
         mtp_fed = std::min(mtp_fed, n), dlo = std::min(dlo, mtp_fed), mrows = std::max(0, std::min(mrow0 + mrows, n) - mrow0);
     }
+    void other_text(int n) { mtp_fed = mrows = 0, mrow0 = flo = fend = dlo = n; }   // the n tokens now read are not the ones its inputs are there for
 #endif
     void mtp_both(const int* next, int T, int p0, int row, bool own, bool draft) {   // own: from its own streams (row of mst), else from the window's
         const double t0 = now_s();
@@ -3392,6 +3393,7 @@ struct Engine {
         mtp_fed = std::min(mtp_fed, std::max(0, n - 1));
         mrows = std::max(0, std::min(mrow0 + mrows, n) - mrow0);
     }
+    void other_text(int n) { mtp_fed = mrows = 0, mrow0 = n; }   // the n tokens now read are not the ones its inputs are there for
 #endif
     int mtp_result(float* p) const {
         const float *a0 = cards[0].mham, *a1 = cards[1].mham, *w = a1[0] > a0[0] ? a1 : a0;
