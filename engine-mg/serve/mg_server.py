@@ -301,6 +301,44 @@ class Vis:
         self.cache = {}   # sha -> (path, n, post ids); insertion order = age
         self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                          "mg_vis-gpu" if A.vis_gpu else "mg_vis")
+        # GPU encodes measured <=3.8 s; CPU encodes took 113 s once. A hung
+        # encode (26 Dec: 76th picture, froze in mtmd_encode_chunk) must not
+        # wedge the request forever -- see _line/_drop below.
+        self.timeout = float(os.environ.get("MG_VIS_TIMEOUT", "30" if A.vis_gpu else "300"))
+
+    def _line(self, timeout):
+        # One line from the encoder, or None on timeout/EOF. Raw-fd read:
+        # a select() timeout on the buffered stdout would strand bytes
+        # already pulled into Python's buffer.
+        buf = b""
+        end = time.monotonic() + timeout
+        while b"\n" not in buf:
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            if not select.select([self.p.stdout], [], [], left)[0]:
+                return None
+            try:
+                chunk = os.read(self.p.stdout.fileno(), 4096)
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf += chunk
+        return buf.split(b"\n", 1)[0]
+
+    def _drop(self):
+        # Kill a hung/dead encoder child; the next encode spawns fresh.
+        if self.p is not None:
+            try:
+                self.p.terminate()
+                self.p.wait(timeout=5)
+            except Exception:
+                try:
+                    self.p.kill()
+                except Exception:
+                    pass
+            self.p = None
 
     def encode(self, data):
         sha = hashlib.sha256(data).hexdigest()
@@ -316,15 +354,24 @@ class Vis:
                 self.p = subprocess.Popen(cmd,
                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                           env=dict(os.environ, CUDA_VISIBLE_DEVICES="2" if A.vis_gpu else ""))
-                if not self.p.stdout.readline().startswith(b"ready"):
+                if self._line(120) != b"ready":
+                    self._drop()
                     raise RuntimeError("mg_vis did not start")
             pic = os.path.join(self.dir, sha + ".img")
             rows = os.path.join(self.dir, sha + ".sve")
             with open(pic, "wb") as f:
                 f.write(_as_stb_friendly(data))
-            self.p.stdin.write(f"{rows}\t{pic}\n".encode())
-            self.p.stdin.flush()
-            ans = self.p.stdout.readline().decode("utf-8", "replace").split()
+            try:
+                self.p.stdin.write(f"{rows}\t{pic}\n".encode())
+                self.p.stdin.flush()
+            except (BrokenPipeError, OSError):
+                self._drop()
+                raise RuntimeError("mg_vis died")
+            line = self._line(self.timeout)
+            if line is None:
+                self._drop()
+                raise RuntimeError(f"mg_vis gave no answer within {self.timeout:g}s")
+            ans = line.decode("utf-8", "replace").split()
             os.unlink(pic)
             if not ans or ans[0] != "ok":
                 raise RuntimeError("mg_vis: " + " ".join(ans[1:12]))
