@@ -137,11 +137,11 @@ The server sees from the file which model it is, and speaks its template and its
   rings) and comes back with its next turn, byte for byte (`DS4_PARK_MIB`).
 
 ## Opt-in 3 or 4 cards (`NCARD`)
-Two cards (`NCARD=2`) remain the default and keep the exact same exchange, split, and reduction order. Pass `NCARD=3` (DeepSeek V4.1 Flash) or `NCARD=4` (V4 / V4.1) to `build.sh` to compile a multi-card build:
+Two cards (`NCARD=2`) remain the default and keep the exact same exchange, split, and reduction order. Pass `NCARD=3` (DeepSeek V4.1 Flash) or `NCARD=4` (V4 / V4.1; compiled only so far, not yet run on four cards) to `build.sh` to compile a multi-card build:
 
 ```bash
 MODEL=v41 NCARD=3 bash engine-ds4/build.sh engine-ds4/ds41_3c
-CUDA_VISIBLE_DEVICES=0,1,2 bash engine-ds4/serve/run_server.sh --model ... -c 65536
+DS4_BIN=$PWD/engine-ds4/ds41_3c CUDA_VISIBLE_DEVICES=0,1,2 bash engine-ds4/serve/run_server.sh --model ... -c 65536
 ```
 
 With `NCARD != 2`, the engine uses driver-staged exchanges between cards (direct inbox words stay `NCARD=2` only) and pads uneven head/output groups cleanly.
