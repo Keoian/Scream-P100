@@ -11,11 +11,12 @@ avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
 [ "$(avail)" -lt 30 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
 CXX=${CXX:-g++-13}; PY=${PY:-python3}
 W=$(mktemp -d "${TMPDIR:-/tmp}/mgbuild.XXXXXX"); trap 'rm -rf "$W"' EXIT
-F="-O3 -std=c++17 -arch=sm_60 -ccbin $CXX -diag-suppress 177 -I$D/src"
+F="-O3 -std=c++17 -arch=sm_60 -ccbin $CXX -diag-suppress 177 -I$D/src -I$D/../engine/src"
 steps() {
   set -e
   $CXX -O3 -std=c++17 -I"$D/src" -c "$D/src/gguf_min.cpp" -o "$W/gguf.o"
   $CXX -O3 -std=c++17 -I"$D/src" -c "$D/src/q4e_serve.cpp" -o "$W/serve.o"
+  $CXX -O3 -std=c++17 -I"$D/../engine/src" -I"${CUDA_HOME:-/usr/local/cuda}/include" -c "$D/../engine/src/elastic.cpp" -o "$W/elastic.o"   # MG_VRAM_ELASTIC
   if [ "${MG_SASSFIX:-1}" = 0 ]; then
     nvcc $F -c -o "$W/mg.o" "$D/src/mg.cu"
   else
@@ -29,7 +30,7 @@ steps() {
     grep -q sassfix "$W/steps2.sh" || { echo "error: no ptxas step found for sassfix"; exit 1; }
     SASSFIX_QUIET=1 SASSFIX_CACHE="${SASSFIX_CACHE:-$HOME/.cache/sassfix}" bash "$W/steps2.sh"
   fi
-  nvcc -ccbin $CXX -o "$OUT.new" "$W/mg.o" "$W/gguf.o" "$W/serve.o" -lcublas
+  nvcc -ccbin $CXX -o "$OUT.new" "$W/mg.o" "$W/gguf.o" "$W/serve.o" "$W/elastic.o" -lcublas -lcuda
 }
 (steps > "$OUT.log" 2>&1) &
 P=$!
