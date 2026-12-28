@@ -39,6 +39,9 @@
 #include "mg_wattn.cuh"
 #include "q4e_serve.hpp"
 #include "mg_power.hpp"
+#include "elastic.hpp"   // engine/src/elastic.* (Megla's --vram-elastic for strata-split-2): VMM-backed regions lent and taken back in place
+
+#include <memory>
 
 namespace mg {
 
@@ -96,8 +99,13 @@ struct Layer {
 };
 constexpr int QKVG = 2 * QC + 2 * HD;   // a token's q | k | v | gate on a card
 constexpr int WMAX = WMAXB;                // the most tokens a window takes (a token and 7 drafts)
+// MG_VRAM_ELASTIC=1 (27 Dec 2026): the global layers' K and V come from CUDA's virtual memory API (fnx::ElasticRegion), so the
+// server's VRAM line can lend the part past the conversation to a picture encoder on a card for a moment and take it back at the same
+// addresses: no kernel sees a pointer change, and positions past the conversation are never read. Off: one cudaMalloc each, as before.
+static bool g_vram_el = false;
 struct Card {
     int c = 0;
+    std::vector<std::unique_ptr<fnx::ElasticRegion>> el;   // MG_VRAM_ELASTIC: the global layers' K and V regions
     cudaStream_t st{};
     std::vector<Layer> L;
     Mat out;
@@ -252,8 +260,16 @@ static void load_card(Model& M, int c) {
         L.kn = up_f32(K, t("attn_k_norm.weight"));
         L.swa = pat.empty() ? (il % 4 != 3) : pat[(size_t) il] != 0;
         L.cap = L.swa ? std::min(M.ctx, M.swa_window + M.tmax) : M.ctx;   // a ring on the window layers
-        L.K = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
-        L.V = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
+        if (g_vram_el && !L.swa) {
+            for (__half** p : {&L.K, &L.V}) {
+                K.el.push_back(std::make_unique<fnx::ElasticRegion>());
+                *p = (__half*) K.el.back()->alloc(c, (size_t) L.cap * HD * 2);
+                K.vram += (size_t) L.cap * HD * 2;
+            }
+        } else {
+            L.K = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
+            L.V = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
+        }
     }
     K.out = up_rows(K, g.t("output.weight"), (int64_t) VH * c, VH);
     K.onorm = up_f32(K, g.t("output_norm.weight"));
@@ -964,6 +980,11 @@ static void load_all(Model& M) {
         emb_ram.assign(M.embd, M.embd + nb);
         M.embd = emb_ram.data();
     }
+    if (const char* v = std::getenv("MG_VRAM_ELASTIC"); v && *v && std::strcmp(v, "0")) {   // the global layers' K/V lendable (VRAM)
+        g_vram_el = true;
+        setenv("FNX_VRAM_CHUNK_MIB", std::getenv("FNX_VRAM_CHUNK_MIB") ? std::getenv("FNX_VRAM_CHUNK_MIB") : "2", 0);   // the P100's granularity
+        std::fprintf(stderr, "mg: MG_VRAM_ELASTIC: the global layers' K/V can be lent (VRAM <mib> gpu=N), %s MiB chunks\n", std::getenv("FNX_VRAM_CHUNK_MIB"));
+    }
     std::vector<std::thread> th;
     for (int c = 0; c < NC; ++c) th.emplace_back([&, c]() { load_card(M, c); });
     for (auto& t : th) t.join();
@@ -980,6 +1001,58 @@ static void load_all(Model& M) {
 // A new prompt goes on from the longest prefix it shares with the conversation: the global layers keep every
 // position, and the window layers' ring (window + chunk rows) still holds positions p - window .. p - 1 when nothing was
 // written more than chunk rows past p (a chat's next turn); further, from a snapshot (mg_park.cuh), or read again from 0.
+// VRAM [mib] [gpu=N] (MG_VRAM_ELASTIC): mib > 0: card N ends with at least mib MiB free, from the global layers' K/V past position keep
+// (every region the same tail, a chunk at a time from the end); mib <= 0: all of it back (zeroed). Between requests only: both cards idle.
+static bool g_lent = false;
+static std::string vram_lend(Model& M, long mib, int gpu, int keep) {
+    if (!g_vram_el) throw std::runtime_error("VRAM: the engine was started without MG_VRAM_ELASTIC=1");
+    for (int c = 0; c < NC; ++c) {
+        CK(cudaSetDevice(c));
+        CK(cudaDeviceSynchronize());
+    }
+    auto free_mib = [](int c) {
+        size_t f = 0, t = 0;
+        CK(cudaSetDevice(c));
+        CK(cudaMemGetInfo(&f, &t));
+        return (long) (f >> 20);
+    };
+    auto take_all = [&] {
+        size_t b = 0;
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            for (auto& r : M.cards[c].el) b += r->take();
+        }
+        g_lent = false;
+        return b;
+    };
+    if (mib <= 0) {
+        const size_t b = take_all();
+        return "VRAM ok lent=0 back=" + std::to_string(b >> 20) + " free=" + std::to_string(free_mib(0)) + "," + std::to_string(free_mib(1));
+    }
+    if (gpu < 0 || gpu >= NC) throw std::runtime_error("VRAM: gpu=" + std::to_string(gpu) + " is not a card of this engine");
+    Card& K = M.cards[gpu];
+    if (K.el.empty()) throw std::runtime_error("VRAM: no elastic regions on card " + std::to_string(gpu));
+    long fr = free_mib(gpu);
+    if (fr >= mib) return "VRAM ok gpu=" + std::to_string(gpu) + " free=" + std::to_string(fr) + " lent=0";
+    const size_t row = (size_t) HD * 2, ch = K.el[0]->chunk;
+    const int step = (int) std::max<size_t>(1, ch / row), cap = M.ctx;
+    CK(cudaSetDevice(gpu));
+    size_t lent = 0;
+    int p = cap - (cap % step);
+    while (fr < mib) {
+        p -= step;
+        if (p < keep) {
+            take_all();
+            throw std::runtime_error("VRAM: " + std::to_string(mib) + " MiB free on card " + std::to_string(gpu) + " needs K/V positions below " +
+                                     std::to_string(keep) + ", which the conversation still holds");
+        }
+        for (auto& r : K.el) lent += r->give((size_t) p * row, (size_t) cap * row);
+        fr = free_mib(gpu);
+    }
+    g_lent = lent > 0;
+    return "VRAM ok gpu=" + std::to_string(gpu) + " free=" + std::to_string(fr) + " lent=" + std::to_string(lent >> 20) + " from=" + std::to_string(p);
+}
+
 struct MgServe : q4e::ServeEngine {
     Model& M;
     Engine& E;
@@ -1037,6 +1110,9 @@ struct MgServe : q4e::ServeEngine {
     int max_window() const override { return g_il ? WMAX : 1; }
     const std::vector<int>& tokens() const override { return toks; }
     std::string info() const override { return "model=muse-glimmer-1.5 engine_build=mg"; }
+    // the K/V past the conversation (and 4096 positions of margin) can be lent to a picture encoder on a card (MG_VRAM_ELASTIC)
+    std::string vram(long mib, int gpu) override { return vram_lend(M, mib, gpu, (int) std::max(toks.size(), (size_t) hi) + 4096); }
+    bool vram_lent() const override { return g_lent; }
     int nprompt = 0;
     // MG_LOG_TOKS=FILE (21 Dec, for the drafter's offline judge): every conversation as int32 n_prompt, n, ids
     void log_toks() {

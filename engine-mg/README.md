@@ -262,6 +262,44 @@ Through the server:
 - a 98,394-token document with two hidden facts: both found; asked again, the answer came in 3.5 s;
 - the tool call came back as `get_weather {"city": "Ljubljana", "days": 3}`, with `days` typed as an integer.
 
+### Pictures on the engine's own card (no third GPU)
+
+With two cards and no spare GPU, `--vis-gpu-borrow N` runs `mg_vis-gpu` on card N of the engine itself, for the length of one
+picture. The engine lends what it does not use for the moment, the global layers' K/V past the conversation, and takes it back
+at the same addresses:
+
+- **The engine** (`MG_VRAM_ELASTIC=1`) allocates the 13 global layers' K and V with `engine/src/elastic.*` (CUDA's virtual memory
+  API, the same code as strata-split-2's `--vram-elastic`, 2 MiB chunks). `VRAM <mib> gpu=N` unmaps their tail, from the end down
+  to 4,096 positions past the conversation, until card N has `mib` MiB free; `VRAM 0` maps it again (zeroed). It answers
+  `VRAM ok ...` or `ERR VRAM: ...` (for example when the conversation is too long to leave room). The positions it lends are past
+  the conversation, so they are never read, and a request that arrives while VRAM is lent takes it back first.
+- **The server**, for a picture it has not cached: under the engine lock, `VRAM <--vis-gpu-mib> gpu=N` (2,560 by default: the
+  projector, its work buffers and a CUDA context), `mg_vis-gpu` on card N, the encoder ends, `VRAM 0`. If the engine refuses or the
+  encoder fails, the CPU `mg_vis` encodes the picture.
+- **`--vis-pin`** (`MG_VIS_PIN=1`): the projector copied into locked RAM (a memfd) when the server starts, and the encoder loads it from
+  there. On a model folder that reads slowly (a FUSE share reads at ~1.4 GB/s even from its cache) the encoder starts in 1.35 s instead
+  of 2.1 s; it costs the projector's size in RAM (1.7 GB).
+
+On two P100s (card 1 on PCIe 3.0 x4, no P2P), 150 W, the 1M context with the drafter (15.6 GB a card), a 522-row picture
+(28 Dec 2026):
+
+| | Time |
+|---|---|
+| lending 1.9 GB of K/V on card 0 | 0.1 s |
+| the encoder's start: CUDA, the vocabulary, the projector | 2.1 s (1.35 s with `--vis-pin`) |
+| the encode on the card | 1.65 s (CPU, 4 cores: ~60 s) |
+| the request, through the server | 6.5 s (5.9 s with `--vis-pin`) |
+
+- Greedy replies are the same bytes before and after a picture (3 of 3), and the same as the engine without `MG_VRAM_ELASTIC`.
+- A 101k-token conversation, then a picture in it, then a question on the document: the picture's turn reused 101,132 tokens and read
+  357, and both answers were right.
+- The speed of the rest is unchanged (bench.py fresh, edits, a 38.8k read and the writing after it, the same day).
+
+```
+MG_VRAM_ELASTIC=1 MG_VIS_PIN=1 serve/run_server.sh --model ... --drafter ... --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  --vis-gpu-borrow 0 --alias muse-glimmer-1.5 --port 8080 -c 1048576
+```
+
 ## Build and test
 
 ```
@@ -301,6 +339,10 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_POOL`, `MG_EMB_RAM` | 1, 1 | card 1 on one thread for the whole run instead of a new thread a token (+0.6 %); the token table copied out of the model file's mapping at load (no page faults between tokens) |
 | `MG_GEMM=0..5` | 4 | tile shapes of `k_gemm` (0-3 are q4e's), with `MG_PF3=0` |
 | `MG_READ_POWER` | off | `185:1024`: 185 W while a read of 1024+ tokens runs (above) |
+| `MG_VRAM_ELASTIC` | 0 | 1: the global layers' K/V lendable with `VRAM <mib> gpu=N` ("Pictures on the engine's own card") |
+| `MG_VIS_GPU_BORROW` (server), `--vis-gpu-borrow` | -1 | N: pictures on card N of the engine itself, with VRAM it lends; -1: off |
+| `MG_VIS_GPU_MIB` (server), `--vis-gpu-mib` | 2560 | MiB free that `--vis-gpu-borrow` asks for |
+| `MG_VIS_PIN` (server), `--vis-pin` | off | the projector copied into locked RAM at start, for the encoder's every start |
 
 Tried and left off:
 
