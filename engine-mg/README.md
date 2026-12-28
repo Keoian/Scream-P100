@@ -276,6 +276,8 @@ at the same addresses:
 - **The server**, for a picture it has not cached: under the engine lock, `VRAM <--vis-gpu-mib> gpu=N` (2,560 by default: the
   projector, its work buffers and a CUDA context), `mg_vis-gpu` on card N, the encoder ends, `VRAM 0`. If the engine refuses or the
   encoder fails, the CPU `mg_vis` encodes the picture.
+- **A turn's new pictures go together:** one lending, one encoder start, then each picture in turn (the ones a conversation sent
+  before come from the cache). Four new pictures in one message: 15.8 s through the server one by one, 12.0 s together.
 - **`--vis-pin`** (`MG_VIS_PIN=1`): the projector copied into locked RAM (a memfd) when the server starts, and the encoder loads it from
   there. On a model folder that reads slowly (a FUSE share reads at ~1.4 GB/s even from its cache) the encoder starts in 1.35 s instead
   of 2.1 s; it costs the projector's size in RAM (1.7 GB).

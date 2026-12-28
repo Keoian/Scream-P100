@@ -391,9 +391,10 @@ class Vis:
             print(f"mg_server: a stray engine line before the VRAM answer: {ans[:80]}", file=sys.stderr, flush=True)
         return None
 
-    def _borrowed(self, rows, pic):
-        # --vis-gpu-borrow N: the engine lends VRAM on card N, mg_vis-gpu runs there for this picture and ends, the engine takes it back.
-        # Under LOCK, so the engine is between requests all the while. -> mg_vis's answer words; raises if anything fails (CPU then)
+    def _borrowed(self, jobs):
+        # --vis-gpu-borrow N: the engine lends VRAM on card N once, one mg_vis-gpu runs there for all of `jobs` ([(rows, pic)]: a turn's
+        # new pictures) and ends, the engine takes the VRAM back. Under LOCK, so the engine is between requests all the while.
+        # -> each job's answer words (None for a picture the encoder failed); raises if the lending or the encoder's start fails (CPU then)
         card, exe = A.vis_gpu_borrow, os.path.join(os.path.dirname(os.path.abspath(__file__)), "mg_vis-gpu")
         if not LOCK.acquire(timeout=QUEUE_SECONDS):
             raise RuntimeError("timed out waiting for the engine")
@@ -406,14 +407,18 @@ class Vis:
             p = subprocess.Popen([exe, "--model", A.model, "--mmproj", self.mmproj, "--threads", str(A.vis_threads),
                                   "--max-tokens", str(A.vis_max_tokens), "--gpu"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(card)))
+            out = []
             try:
                 if self._line(120, p) != b"ready":
                     raise RuntimeError("mg_vis-gpu did not start")
-                p.stdin.write(f"{rows}\t{pic}\n".encode())
-                p.stdin.flush()
-                line = self._line(60, p)
-                if line is None:
-                    raise RuntimeError("mg_vis-gpu gave no answer within 60 s")
+                for rows, pic in jobs:
+                    p.stdin.write(f"{rows}\t{pic}\n".encode())
+                    p.stdin.flush()
+                    line = self._line(60, p)
+                    if line is None:   # a hung encode: the rest go to the CPU
+                        out += [None] * (len(jobs) - len(out))
+                        break
+                    out.append(line.decode("utf-8", "replace").split())
             finally:
                 try:
                     p.stdin.close()
@@ -421,15 +426,47 @@ class Vis:
                     p.wait(timeout=10)
                 except Exception:
                     p.kill()
-            words = line.decode("utf-8", "replace").split()
-            print(f"mg_server: picture on card {card}: VRAM lent in {t_lend:.1f} s ({ans[8:]}), encoder start + encode "
+            print(f"mg_server: {len(jobs)} picture(s) on card {card}: VRAM lent in {t_lend:.1f} s ({ans[8:]}), encoder start + encode "
                   f"{time.monotonic() - t0 - t_lend:.1f} s", file=sys.stderr, flush=True)
-            return words
+            return out
         finally:
             back = self._engine_vram("VRAM 0")
             if not back or not back.startswith("VRAM ok"):
                 print(f"mg_server: taking VRAM back: {back} (the engine takes it back before the next request itself)", file=sys.stderr, flush=True)
             LOCK.release()
+
+    def encode_many(self, datas):
+        """A turn's pictures in order -> [(sha, entry)]. With --vis-gpu-borrow the ones not cached are encoded together: one lending,
+        one encoder start; any that fail there go through encode() (the CPU encoder)."""
+        if A.vis_gpu_borrow >= 0:
+            with self.lock:
+                todo = {}
+                for d in datas:
+                    sha = hashlib.sha256(d).hexdigest()
+                    if sha not in self.cache and sha not in todo:
+                        todo[sha] = d
+                if todo:
+                    jobs = []
+                    for sha, d in todo.items():
+                        pic, rows = os.path.join(self.dir, sha + ".img"), os.path.join(self.dir, sha + ".sve")
+                        with open(pic, "wb") as f:
+                            f.write(_as_stb_friendly(d))
+                        jobs.append((sha, rows, pic))
+                    try:
+                        for (sha, rows, pic), ans in zip(jobs, self._borrowed([(r, pc) for _, r, pc in jobs])):
+                            if ans and ans[0] == "ok":
+                                self._keep(sha, rows, ans)
+                            else:
+                                print(f"mg_server: a picture on card {A.vis_gpu_borrow} failed ({' '.join((ans or ['no answer'])[:8])}); the CPU encoder "
+                                      "takes it", file=sys.stderr, flush=True)
+                    except Exception as ex:
+                        print(f"mg_server: pictures on card {A.vis_gpu_borrow} failed ({ex}); the CPU encoder takes them", file=sys.stderr, flush=True)
+                    for _, _, pic in jobs:
+                        try:
+                            os.unlink(pic)
+                        except OSError:
+                            pass
+        return [self.encode(d) for d in datas]   # the ones just encoded come from the cache
 
     def encode(self, data):
         sha = hashlib.sha256(data).hexdigest()
@@ -443,7 +480,7 @@ class Vis:
                 with open(pic, "wb") as f:
                     f.write(_as_stb_friendly(data))
                 try:
-                    ans = self._borrowed(rows, pic)
+                    ans = self._borrowed([(rows, pic)])[0]
                     os.unlink(pic)
                     if not ans or ans[0] != "ok":
                         raise RuntimeError("mg_vis-gpu: " + " ".join(ans[1:12]))
@@ -508,12 +545,13 @@ def prompt_ids(text, pics):
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
     ids, files, keys = [], [], []
+    enc = iter(VIS.encode_many([pics[int(pieces[j])] for j in range(1, len(pieces), 2)]))   # all of them first: one lending for a turn's pictures
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
                 ids += TOK.ids(piece, j == 0)
         else:
-            sha, (rows, n, pre, post) = VIS.encode(pics[int(piece)])
+            sha, (rows, n, pre, post) = next(enc)
             ids += pre + [IMG_PAD] * n + post
             files.append(rows)
             keys.append(sha[:16])
