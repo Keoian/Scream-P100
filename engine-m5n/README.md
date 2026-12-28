@@ -305,6 +305,7 @@ with ggml-org's current upload (Q8_0 dense weights) and the host CPU at its full
     mtmd's own two attention paths are from each other. Asked for 23 values in two infographics and a newspaper page, the model got 23 right with the cards' rows and 23 with the CPU's.
   - `--vis-on cpu` (or `M5N_VIS_ON=cpu`) encodes on the CPU as before. The server also does that by itself when the cards cannot (no VRAM or RAM to spare, a grid of a single row).
   - `--vis-max-tokens` (1,024) scales big pictures down.
+  - The server keeps a picture's files (10-15 MB each, up to 32 pictures) in `/dev/shm` when it has 1 GB free, else in the temporary directory, and drops the oldest ones while less than 256 MB is free there. `M5N_VIS_DIR` names another place. In Docker, `/dev/shm` is 64 MB unless the container is started with `--shm-size`.
 
 ## Reading in FP16 (the default) or FP32 (a switch)
 

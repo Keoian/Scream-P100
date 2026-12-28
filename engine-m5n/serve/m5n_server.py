@@ -281,6 +281,18 @@ class Pic:
         self.pix = self.rows = None   # files: the prepared pixels (--vis-on cards), the encoder's rows
 
 
+VIS_DIR_MIN = 1 << 30    # /dev/shm is used for the pictures' files when it has this much free
+VIS_DIR_KEEP = 256 << 20  # the cache of pictures gives up its oldest ones while less than this is free
+
+
+def free_bytes(d):
+    try:
+        st = os.statvfs(d)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return 0
+
+
 class Vis:
     """Pictures become rows (the SVE1 records GENI reads), kept by the hash of the picture's bytes: a conversation's next turn sends the
     same picture again without a second encode. m5n_vis, kept up, prepares the pixels and the engine encodes them (its VIS command, under
@@ -290,11 +302,17 @@ class Vis:
         self.lock = threading.Lock()
         self.cards = A.vis_on == "cards"
         self.p = {}   # "pixels" / "rows" -> m5n_vis in that mode
-        base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
-        for d in os.listdir(base):   # what a server that was killed left there
-            m = re.fullmatch(r"m5n-vis-pid(\d+)-\w+", d)
-            if m and not os.path.exists("/proc/" + m[1]):
-                shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+        bases = [d for d in (os.environ.get("M5N_VIS_DIR"), "/dev/shm", tempfile.gettempdir()) if d and os.path.isdir(d)]
+        for base in dict.fromkeys(bases):   # what a server that was killed left there
+            for d in os.listdir(base):
+                m = re.fullmatch(r"m5n-vis-pid(\d+)-\w+", d)
+                if m and not os.path.exists("/proc/" + m[1]):
+                    shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+        # A picture's rows take 10-15 MB and up to 32 are kept, so a small /dev/shm (Docker gives a container 64 MB) fills up and the
+        # writes fail with ENOSPC. M5N_VIS_DIR if given, else /dev/shm when it has VIS_DIR_MIN free, else the temporary directory.
+        base = bases[0] if os.environ.get("M5N_VIS_DIR") else next((d for d in bases if free_bytes(d) >= VIS_DIR_MIN), max(bases, key=free_bytes))
+        if base != "/dev/shm":
+            print(f"m5n_server: pictures' files in {base} (/dev/shm: {free_bytes('/dev/shm') >> 20} MiB free)", file=sys.stderr, flush=True)
         self.dir = tempfile.mkdtemp(prefix=f"m5n-vis-pid{os.getpid()}-", dir=base)
         self.cache = {}   # sha -> Pic; insertion order = age
         self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(A.tok)), "m5n_vis")
@@ -369,9 +387,9 @@ class Vis:
         pic.pix = None
         return pic.rows
 
-    def trim(self):   # the 32 used last stay (LOCK held: no request is about to read a file)
+    def trim(self):   # the 32 used last stay, fewer when the directory runs short of room (LOCK held: no request is about to read a file)
         with self.lock:
-            while len(self.cache) > 32:
+            while len(self.cache) > 32 or (len(self.cache) > 1 and free_bytes(self.dir) < VIS_DIR_KEEP):
                 pic = self.cache.pop(next(iter(self.cache)))
                 for f in (pic.pix, pic.rows):
                     try:
