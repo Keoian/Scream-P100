@@ -413,7 +413,7 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_LASTKV`, `MG_REST` | 1, 1 | reading: only K and V in the last layer where no logits are needed; small tiles for a chunk's rest. The same bits |
 | `MG_SHORT` | 16 | a read of up to this many tokens goes through windows |
 | `MG_SNAPS` | 3 | snapshots a conversation keeps (0: none) |
-| `MG_PARK_MIB` | 8192 | page-locked RAM for parked conversations, by default at most a quarter of the free RAM (0: none) |
+| `MG_PARK_MIB` | 8192 | page-locked RAM for parked conversations, by default at most a quarter of the free RAM (0: none, on disk neither) |
 | `MG_PARK_DIR` | off | a folder: conversations RAM cannot hold are parked on disk there and outlive restarts (`mg_park.cuh`) |
 | `MG_PARK_DISK_GIB` | 64 | the most the disk tier's files take; the longest unused go first |
 | `MG_PARK_DISK_MIN` | 8192 | shorter conversations are not written to disk |
