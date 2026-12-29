@@ -287,6 +287,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | Switch | Default | What it does |
 |---|---|---|
 | `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 52 -> 88 tok/s, the same replies |
+| `MG_DATES` (server) | off | 1: one date per conversation and a time on each new user turn, fixed when first seen: midnight changes no prompt (#112) |
+| `MG_DATES_FILE` (server) | `~/.cache/mg_server/dates.json` | where `MG_DATES` keeps them (history hashes, no message text) |
 | `MG_D2_ROWS` | 0 | the drafter's block. 0: 4 or 8 rows as the text goes; 2-8: always this many (the last token and one draft less) |
 | `MG_D2_HOLD` | 48 | tokens of the first pause when drafts do not pay (0: drafts always). The replies are the same |
 | `MG_D2_QMIN` | 0 | 0: the planned number of drafts; above 0: drafts up to the first one with a confidence under it |
