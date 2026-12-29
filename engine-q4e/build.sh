@@ -60,6 +60,8 @@ if [ "$ARCH" = sm_52 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 # CUDA 11.8 emulates no f16 arithmetic on sm_35, so src/q4e_sm52.cuh supplies all four ops.
 if [ "$ARCH" = sm_35 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}")
+# explicit P5000 guard for code added for the Quadro P5000 only (sm_61 without Q4E_TITAN is not enough: ARCH=sm_61 alone is Titan Xp)
+[ "$P5000" = 1 ] && NV+=(-DQ4E_P5000=1)
 # CUBLAS=1 (off unless set): src/q4e_pf_read.cuh's Q4E_PF_CUBLAS path, linked with cuBLAS; the Q4E_TITAN f32 builds only
 LIBS=()
 if [ "${CUBLAS:-0}" = 1 ]; then

@@ -708,7 +708,11 @@ struct Engine {
     }
     void load() {
         lim = std::min(a.layers, NL);
+#if HY41_P5000
+        if (lim > 1 && !CpuExperts::supported()) throw std::runtime_error("hy41: the processor has no AVX2 (FMA, F16C)");
+#else
         if (lim > 1 && !CpuExperts::supported()) throw std::runtime_error("hy41: the processor lacks what this build needs: AVX-512 (F, BW, DQ, VL), or AVX2 with FMA, F16C and BMI2");
+#endif
         const double t0 = now_s();
         int nd = 0;
         CK(cudaGetDeviceCount(&nd));

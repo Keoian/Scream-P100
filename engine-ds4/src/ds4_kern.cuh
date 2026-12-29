@@ -8,6 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 
+// Explicit guard for the Quadro P5000 (sm_61) paths added for that card only. The default (0) keeps the P100 (sm_60) kernels.
+#ifndef DS4_P5000
+#define DS4_P5000 0
+#endif
+
 namespace ds4 {
 
 #ifdef DS41   // DeepSeek V4.1 Flash (ds41_kern.cuh has what it does its own way)
@@ -129,6 +134,29 @@ __device__ __forceinline__ float h2sum(__half2 h) {
     const float2 f = __half22float2(h);
     return f.x + f.y;
 }
+#if DS4_P5000
+__device__ __forceinline__ float2 h2f(uint32_t u) { return __half22float2(as_h2(u)); }
+__device__ __forceinline__ float s8b(uint32_t v, int k) { return (float) ((int) (v << (24 - 8 * k)) >> 24); }
+// P5000 (GP104): HFMA2 runs at 1/64 of f32, so the remaining FP16-pair arithmetic is done in f32 and rounded back.
+__device__ __forceinline__ __half2 p5_hfma2(__half2 a, __half2 b, __half2 c) {
+    const float2 x = __half22float2(a), y = __half22float2(b), z = __half22float2(c);
+    return __floats2half2_rn(fmaf(x.x, y.x, z.x), fmaf(x.y, y.y, z.y));
+}
+__device__ __forceinline__ __half2 p5_hmul2(__half2 a, __half2 b) {
+    const float2 x = __half22float2(a), y = __half22float2(b);
+    return __floats2half2_rn(x.x * y.x, x.y * y.y);
+}
+__device__ __forceinline__ __half2 p5_hadd2(__half2 a, __half2 b) {
+    const float2 x = __half22float2(a), y = __half22float2(b);
+    return __floats2half2_rn(x.x + y.x, x.y + y.y);
+}
+__device__ __forceinline__ __half p5_hadd(__half a, __half b) { return __float2half_rn(__half2float(a) + __half2float(b)); }
+#else
+#define p5_hfma2 __hfma2
+#define p5_hmul2 __hmul2
+#define p5_hadd2 __hadd2
+#define p5_hadd __hadd
+#endif
 // a warp: hw = post (4) and the Sinkhorn-normalized comb (16); lanes 0..15: comb[dst + 4 src], dst = lane & 3, src = lane >> 2
 __device__ __forceinline__ void hc_comb(const float* m, float r, const float* base, const float* scale, float* hw, float heps, int iters) {
     const int tid = threadIdx.x & 31, l = tid & 15;
@@ -1290,7 +1318,7 @@ __global__ void __launch_bounds__(128 * WK) k_att_s(const float* __restrict__ q,
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
-                for (int j = 0; j < LK; ++j) acc[h][j] = __hfma2(as_h2(qv[h]), as_h2(kv[j]), acc[h][j]);
+                for (int j = 0; j < LK; ++j) acc[h][j] = p5_hfma2(as_h2(qv[h]), as_h2(kv[j]), acc[h][j]);
         }
 #pragma unroll
         for (int h = 0; h < 8; ++h)
@@ -1328,9 +1356,9 @@ __global__ void __launch_bounds__(256) k_att_sw(const float* __restrict__ q, Key
         float v[8];
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
-            __half2 c = __hmul2(qv[h][0], as_h2(kv[0]));
+            __half2 c = p5_hmul2(qv[h][0], as_h2(kv[0]));
 #pragma unroll
-            for (int i = 1; i < 8; ++i) c = __hfma2(qv[h][i], as_h2(kv[i]), c);
+            for (int i = 1; i < 8; ++i) c = p5_hfma2(qv[h][i], as_h2(kv[i]), c);
             v[h] = h2sum(c);
         }
         const float s = wsum8(v);
@@ -1370,9 +1398,9 @@ __global__ void __launch_bounds__(2 * OGC * 32) k_att_sx(const float* __restrict
             float v[8];
 #pragma unroll
             for (int h = 0; h < 8; ++h) {
-                __half2 c = __hmul2(qv[h][0], as_h2(kv[0]));
+                __half2 c = p5_hmul2(qv[h][0], as_h2(kv[0]));
 #pragma unroll
-                for (int i = 1; i < 8; ++i) c = __hfma2(qv[h][i], as_h2(kv[i]), c);
+                for (int i = 1; i < 8; ++i) c = p5_hfma2(qv[h][i], as_h2(kv[i]), c);
                 v[h] = h2sum(c);
             }
             const float r = wsum8(v);
@@ -1492,7 +1520,7 @@ __global__ void __launch_bounds__(128 * WD) k_att_v(const float* __restrict__ S,
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
-                for (int j = 0; j < LD; ++j) acc[h][j] = __hfma2(as_h2(wv[h]), as_h2(x[j]), acc[h][j]);
+                for (int j = 0; j < LD; ++j) acc[h][j] = p5_hfma2(as_h2(wv[h]), as_h2(x[j]), acc[h][j]);
             if ((i & 15) == 15 || i == KP - 1)
 #pragma unroll
                 for (int h = 0; h < 8; ++h)
@@ -1869,9 +1897,9 @@ struct Unit {
         uint32_t w[16];
         float s0, s1;
         decode(cb, sg, w, s0, s1);
-        __half2 h0 = __hmul2(as_h2(w[0]), x[0]), h1 = __hmul2(as_h2(w[8]), x[8]);
+        __half2 h0 = p5_hmul2(as_h2(w[0]), x[0]), h1 = p5_hmul2(as_h2(w[8]), x[8]);
 #pragma unroll
-        for (int i = 1; i < 8; ++i) h0 = __hfma2(as_h2(w[i]), x[i], h0), h1 = __hfma2(as_h2(w[8 + i]), x[8 + i], h1);
+        for (int i = 1; i < 8; ++i) h0 = p5_hfma2(as_h2(w[i]), x[i], h0), h1 = p5_hfma2(as_h2(w[8 + i]), x[8 + i], h1);
         return h2sum(h0) * s0 + h2sum(h1) * s1;
     }
 };
@@ -1930,10 +1958,10 @@ template <int TY> __device__ __forceinline__ float unit_dot(const uint4* cb, uin
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const uint4 m0 = cb[c[i] & 511], m1 = cb[(c[i] >> 16) & 511], g0 = signs((c[i] >> 9) & 127), g1 = signs(c[i] >> 25);
-            __half2 h = __hmul2(as_h2(m0.x ^ g0.x), x[8 * i]);
-            h = __hfma2(as_h2(m0.y ^ g0.y), x[8 * i + 1], h), h = __hfma2(as_h2(m0.z ^ g0.z), x[8 * i + 2], h), h = __hfma2(as_h2(m0.w ^ g0.w), x[8 * i + 3], h);
-            h = __hfma2(as_h2(m1.x ^ g1.x), x[8 * i + 4], h), h = __hfma2(as_h2(m1.y ^ g1.y), x[8 * i + 5], h);
-            h = __hfma2(as_h2(m1.z ^ g1.z), x[8 * i + 6], h), h = __hfma2(as_h2(m1.w ^ g1.w), x[8 * i + 7], h);
+            __half2 h = p5_hmul2(as_h2(m0.x ^ g0.x), x[8 * i]);
+            h = p5_hfma2(as_h2(m0.y ^ g0.y), x[8 * i + 1], h), h = p5_hfma2(as_h2(m0.z ^ g0.z), x[8 * i + 2], h), h = p5_hfma2(as_h2(m0.w ^ g0.w), x[8 * i + 3], h);
+            h = p5_hfma2(as_h2(m1.x ^ g1.x), x[8 * i + 4], h), h = p5_hfma2(as_h2(m1.y ^ g1.y), x[8 * i + 5], h);
+            h = p5_hfma2(as_h2(m1.z ^ g1.z), x[8 * i + 6], h), h = p5_hfma2(as_h2(m1.w ^ g1.w), x[8 * i + 7], h);
             r = fmaf(h2sum(h), (float) (2 * ((a >> (4 * i)) & 15) + 1), r);
         }
         return r * (d * 0.125f);
@@ -1946,8 +1974,8 @@ template <int TY> __device__ __forceinline__ float unit_dot(const uint4* cb, uin
         const uint32_t b = c[i >> 1] >> (16 * (i & 1));
         const uint2 m0 = cb2[b & 255], m1 = cb2[(b >> 8) & 255];
         const uint4 g = signs((a >> (7 * i)) & 127);
-        h = i & 1 ? __hfma2(as_h2(m0.x ^ g.x), x[4 * i], h) : __hmul2(as_h2(m0.x ^ g.x), x[4 * i]);
-        h = __hfma2(as_h2(m0.y ^ g.y), x[4 * i + 1], h), h = __hfma2(as_h2(m1.x ^ g.z), x[4 * i + 2], h), h = __hfma2(as_h2(m1.y ^ g.w), x[4 * i + 3], h);
+        h = i & 1 ? p5_hfma2(as_h2(m0.x ^ g.x), x[4 * i], h) : p5_hmul2(as_h2(m0.x ^ g.x), x[4 * i]);
+        h = p5_hfma2(as_h2(m0.y ^ g.y), x[4 * i + 1], h), h = p5_hfma2(as_h2(m1.x ^ g.z), x[4 * i + 2], h), h = p5_hfma2(as_h2(m1.y ^ g.w), x[4 * i + 3], h);
         if (i & 1) r += h2sum(h);
     }
     return r * (d * 0.25f) * (float) (2 * (a >> 28) + 1);

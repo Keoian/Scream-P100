@@ -2111,6 +2111,7 @@ struct Engine {
     // decide what is read). hgemm16: Y16[T][rows] = X . W^T in f16; with peer, in token slices as gemm_xchg's, each copied into the
     // other card's peer rows on P.cps while the next one computes (f16 sums cross as f16: half the bytes, nothing more rounded)
     int pf_half = 0;
+    int pf_dp4a = 0;   // M5N_PF_DP4A (P5000 only): the chunk's dense Q8_0 GEMMs and MXFP4 experts on native DP4A (lossy; needs M5N_PF_HALF=0 and M5N_PF_GEMM=2)
     int hg = 2;        // M5N_HG: the fast read's dense GEMMs: 2 k_hgc (f16 sums of 128 columns, added up in f16), 3 k_hgc (added up in f32), 0 cuBLAS Hgemm (one f16 chain)
     int up64 = 1;      // M5N_UP64: its experts' UP in tiles of 64 picks (k_moe_up64, the same bits); 0 tiles of 32
     int dnr = 1;       // M5N_DNR: its experts' DOWN by row pairs (k_moe_dnr: skips single zero columns, sums of 512 columns); 0 k_moe_dnh0c
@@ -2223,9 +2224,56 @@ struct Engine {
         const cudaError_t e = cudaGetLastError();
         throw std::runtime_error("m5n: cublasSgemm failed (status " + std::to_string((int) cs) + ", line " + std::to_string(line) + ", CUDA: " + cudaGetErrorName(e) + ")");
     }
+#if M5N_P5000
+    // M5N_PF_DP4A: the dense Q8_0 GEMMs quantize X once per call into P.w32 (q8 [cpad][cols] + f32 scales [cpad][cols/32]) and run DP4A.
+    // Returns false (P.w32 untouched) when the matrix, tile grid or workspace does not fit, leaving the exact f32 path.
+    bool dense_dp4a_full(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, int ldy, float beta) {
+        Pf& P = K.pf;
+        if (!pf_dp4a || pf_half || pf_gemm != 2 || !W.q || W.cols <= 0 || W.cols % 32 != 0 || T < 64 || !P.w32) return false;
+        M5nDp4aPlan plan;
+        if (!m5n_dp4a_plan(W.rows, W.cols, T, plan)) return false;
+        const int cpad = (T + 255) & ~255;
+        const size_t need = (size_t) cpad * W.cols + (size_t) cpad * (W.cols / 32) * 4;
+        if (need > (size_t) P.w32_n * 4) return false;
+        int8_t* const xq = (int8_t*) P.w32;
+        float* const xs = (float*) (xq + (size_t) cpad * W.cols);
+        const size_t total = (size_t) cpad * (W.cols >> 5);
+        k_m5n_q8_quant<<<(unsigned) ((total + 255) / 256), 256, 0, K.st>>>(X, cpad, T, W.cols, ldx, xq, xs);
+        m5n_launch_dp4a_plan(plan, W.q, W.s, W.rows, W.cols, xq, xs, T, Y, ldy, beta, K.st);
+        return true;
+    }
+    // the sliced exchanges (gemm_xchg / send_gemm): quantize all T rows once, then run the slices; false if any slice's plan fails
+    bool dense_dp4a_prep(Card& K, const Mat16& W, const float* X, int ldx, int T, int S, int ts) {
+        Pf& P = K.pf;
+        if (!pf_dp4a || pf_half || pf_gemm != 2 || !W.q || W.cols <= 0 || W.cols % 32 != 0 || T < 64 || !P.w32) return false;
+        const int cpad = (T + 255) & ~255;
+        const size_t need = (size_t) cpad * W.cols + (size_t) cpad * (W.cols / 32) * 4;
+        if (need > (size_t) P.w32_n * 4) return false;
+        for (int s = 0; s < S; ++s) {
+            const int t0 = s * ts, tn = std::min(ts, T - t0);
+            if (tn <= 0) break;
+            M5nDp4aPlan plan;
+            if (!m5n_dp4a_plan(W.rows, W.cols, tn, plan)) return false;
+        }
+        int8_t* const xq = (int8_t*) P.w32;
+        float* const xs = (float*) (xq + (size_t) cpad * W.cols);
+        const size_t total = (size_t) cpad * (W.cols >> 5);
+        k_m5n_q8_quant<<<(unsigned) ((total + 255) / 256), 256, 0, K.st>>>(X, cpad, T, W.cols, ldx, xq, xs);
+        return true;
+    }
+    void dense_dp4a_slice(Card& K, const Mat16& W, const int8_t* xq, const float* xs, int t0, int tn, float* Y, int ldy, float beta) {
+        M5nDp4aPlan plan;
+        m5n_dp4a_plan(W.rows, W.cols, tn, plan);
+        m5n_launch_dp4a_plan(plan, W.q, W.s, W.rows, W.cols, xq + (size_t) t0 * W.cols, xs + (size_t) t0 * (W.cols >> 5),
+                             tn, Y, ldy, beta, K.st);
+    }
+#endif
     void gemm(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, int ldy, float beta = 0.f, bool fp32 = false) {
         Pf& P = K.pf;
         const size_t n = (size_t) W.rows * W.cols;
+#if M5N_P5000
+        if (!fp32 && dense_dp4a_full(K, W, X, ldx, T, Y, ldy, beta)) return;
+#endif
         if (pf_half && !fp32) {
             half_alloc(K);
             if (hg >= 2 && W.q && W.cols % 32 == 0 && beta == 0.f && ldy % 4 == 0) {
@@ -2281,11 +2329,27 @@ struct Engine {
         Card& O = M.cards[o];
         float* dst = O.pf.recv[b];
         const size_t n = (size_t) W.rows * W.cols;
+        const int S = std::min({xs, 8, T / 1024}), ts = (T + S - 1) / S;
+#if M5N_P5000
+        if (dense_dp4a_prep(K, W, X, ldx, T, S, ts)) {
+            const int cpad = (T + 255) & ~255;
+            const int8_t* const xq = (const int8_t*) P.w32;
+            const float* const xsc = (const float*) (xq + (size_t) cpad * W.cols);
+            for (int s = 0; s < S; ++s) {
+                const int t0 = s * ts, tn = std::min(ts, T - t0);
+                if (tn <= 0) break;
+                dense_dp4a_slice(K, W, xq, xsc, t0, tn, Y + (size_t) t0 * N, N, beta);
+                CK(cudaEventRecord(P.ev_s[s], K.st));
+                CK(cudaStreamWaitEvent(P.cps, P.ev_s[s], 0));
+                CK(cudaMemcpyPeerAsync(dst + (size_t) t0 * N, o, Y + (size_t) t0 * N, c, (size_t) tn * N * 4, P.cps));
+            }
+            return P.recv[xchg_meet(K)];
+        }
+#endif
         if (W.q)
             k_q8_f32<<<(unsigned) std::min<size_t>((n / 4 + 255) / 256, 4096), 256, 0, K.st>>>(W.q, W.s, n, P.w32);
         else
             k_bf16_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 4096), 256, 0, K.st>>>(W.d, n, P.w32);
-        const int S = std::min({xs, 8, T / 1024}), ts = (T + S - 1) / S;
         const float one = 1.f;
         for (int s = 0; s < S; ++s) {
             const int t0 = s * ts, tn = std::min(ts, T - t0);
@@ -2808,6 +2872,14 @@ struct Engine {
                 rows_only("M5N_PF_MOEH=1");
                 k_moe_half<true><<<dim3(nup, FEC / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], h_x16[K.c], nullptr, P.eh);
                 k_moe_half<false><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
+#if M5N_P5000
+            } else if (pf_dp4a && !pf_half && pf_gemm == 2 && nup > 0) {
+                k_m5n_moe_dp4a<true, true><<<dim3(nup, FEC / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.lat, nullptr, P.eh);
+                if (g_dnc)
+                    k_m5n_moe_dp4a<false, true><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
+                else
+                    k_m5n_moe_dp4a<false, false><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
+#endif
             } else if (pf_gemm == 2 && nup > 0) {
                 static_assert(G2M == GBM, "k_moe_gemm2 takes k_moe_gemm's tiles");
                 k_moe_gemm2<true><<<dim3(nup, FEC / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.lat, nullptr, P.eh);
@@ -3641,9 +3713,26 @@ struct Engine {
             return;
         }
         const size_t n = (size_t) W.rows * W.cols;
+        const int S = xs <= 1 ? 1 : std::max(1, std::min({xs, 8, T / 1024})), ts = (T + S - 1) / S;   // (gemm_xchg's slices)
+#if M5N_P5000
+        if (dense_dp4a_prep(K, W, X, ldx, T, S, ts)) {
+            const int cpad = (T + 255) & ~255;
+            const int8_t* const xq = (const int8_t*) P.w32;
+            const float* const xsc = (const float*) (xq + (size_t) cpad * W.cols);
+            for (int i = 0; i < S; ++i) {
+                const int t0 = i * ts, tn = std::min(ts, T - t0);
+                if (tn <= 0) break;
+                dense_dp4a_slice(K, W, xq, xsc, t0, tn, Y + (size_t) t0 * N, N, beta);
+                CK(cudaEventRecord(P.ev_s[i], K.st));
+                CK(cudaStreamWaitEvent(P.cps, P.ev_s[i], 0));
+                CK(cudaMemcpyPeerAsync(dst + (size_t) t0 * N, o, Y + (size_t) t0 * N, c, (size_t) tn * N * 4, P.cps));
+            }
+            CK(cudaEventRecord(ev, P.cps));
+            return;
+        }
+#endif
         if (W.q) k_q8_f32<<<(unsigned) std::min<size_t>((n / 4 + 255) / 256, 4096), 256, 0, K.st>>>(W.q, W.s, n, P.w32);
         else k_bf16_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 4096), 256, 0, K.st>>>(W.d, n, P.w32);
-        const int S = xs <= 1 ? 1 : std::max(1, std::min({xs, 8, T / 1024})), ts = (T + S - 1) / S;   // (gemm_xchg's slices)
         const float one = 1.f;
         for (int i = 0; i < S; ++i) {
             const int t0 = i * ts, tn = std::min(ts, T - t0);
@@ -4942,6 +5031,9 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_READ_TOPK")) E.read_topk = std::min(TK, std::max(1, atoi(v)));
     if (const char* v = env("M5N_READ_RES")) E.read_res = atoi(v);
     E.pf_half = pf_half_env();
+#if M5N_P5000
+    E.pf_dp4a = env("M5N_PF_DP4A") ? (atoi(env("M5N_PF_DP4A")) != 0) : 0;
+#endif
     if (const char* v = env("M5N_HG")) E.hg = atoi(v);
     if (const char* v = env("M5N_UP64")) E.up64 = atoi(v);
     if (const char* v = env("M5N_RUN_COPY")) E.run_copy = atoi(v);
@@ -6089,6 +6181,9 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_READ_TOPK")) E.read_topk = std::min(TK, std::max(1, atoi(v)));
     if (const char* v = env("M5N_READ_RES")) E.read_res = atoi(v);
     E.pf_half = pf_half_env();
+#if M5N_P5000
+    E.pf_dp4a = env("M5N_PF_DP4A") ? (atoi(env("M5N_PF_DP4A")) != 0) : 0;
+#endif
     if (const char* v = env("M5N_HG")) E.hg = atoi(v);
     if (const char* v = env("M5N_UP64")) E.up64 = atoi(v);
     if (const char* v = env("M5N_RUN_COPY")) E.run_copy = atoi(v);
