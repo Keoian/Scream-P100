@@ -1005,11 +1005,7 @@ inline bool pageable_ccache() {
 // the park pool's bytes for a card: page-locked (cudaHostAllocPortable) unless Q4E_PAGEABLE_CCACHE=1, then pageable anonymous
 // memory (on Q4E_NUMA=1's card node, as host_alloc does for its page-locked allocations)
 uint8_t* ccache_alloc(size_t bytes) {
-    if (!pageable_ccache()) {
-        void* h = nullptr;
-        CK(cudaHostAlloc(&h, bytes, cudaHostAllocPortable));
-        return (uint8_t*) h;
-    }
+    if (!pageable_ccache()) return (uint8_t*) host_alloc(bytes, cudaHostAllocPortable);
     void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (h == MAP_FAILED) throw std::runtime_error("q4e: no pageable host memory for " + std::to_string(bytes) + " bytes");
     const int node = card_node();
@@ -3592,19 +3588,12 @@ struct Engine {
     // here must not turn parking off); Q4E_PARK_MIB wins when both are set (said once); neither: 4000 a card, as before
     static inline long cache_flag_mib = -1;
     static void set_cache_mib(long mib) { cache_flag_mib = mib; }
-    // the parked entry that should hold pin='s keep: a conversation that holds the prefix, a WHOLE one preferred over a
-    // prompt parked as read (at_ckpt) — the whole conversation is the durable artifact, the prompt form is its checkpoint
-    // alone and parks moments before the whole one — the shortest of them (-1: none holds the prefix, or pin= off)
+    // the parked entry that holds pin='s keep: the one that IS the prefix (-1: none yet, or pin= off). A whole conversation that starts
+    // with it is no use to the next branch (its recurrent states are those of its end, park_find needs all of its tokens)
     int park_keep_target() const {
-        if (pin_prefix.empty()) return -1;
-        int best_whole = -1, best_prompt = -1;
-        for (size_t i = 0; i < park.size(); ++i) {
-            const std::vector<int>& t = park[i].toks;
-            if (t.size() < pin_prefix.size() || !std::equal(pin_prefix.begin(), pin_prefix.end(), t.begin())) continue;
-            int& best = park[i].prompt ? best_prompt : best_whole;
-            if (best < 0 || t.size() < park[(size_t) best].toks.size()) best = (int) i;
-        }
-        return best_whole >= 0 ? best_whole : best_prompt;
+        for (size_t i = 0; i < park.size(); ++i)
+            if (!pin_prefix.empty() && park[i].toks == pin_prefix) return (int) i;
+        return -1;
     }
     // pin=N (a request's hint, Strata's semantics): the first N tokens are a shared read-only prefix (a long document many
     // short queries branch from). What makes the branches cheap is the prefix itself, in two parts: the read that passes the
@@ -3612,10 +3601,9 @@ struct Engine {
     // only its question (rewind's best_ckpt finds N); and the prefix is parked as an entry of its own (park_pin_prefix: the
     // rows 0..N and the states at N), which park_find gives every branch off it even after another conversation has used
     // slot 0 (its read overwrites the rows, its rewind drops the host checkpoint). The keep is that entry's — exactly ONE
-    // parked entry is kept, the branches go out by age. The keep is taken here, when pin= arrives and an entry already holds
-    // the prefix (park_keep_target), in park_slot's hstate mode when the prefix entry parks, or — when no chunked read ever
-    // crossed the boundary — by the first WHOLE conversation holding the prefix. A later pin= with another prefix moves the
-    // keep to that prefix's entry; the same prefix again (the next branch) leaves it be
+    // parked entry is kept, the branches go out by age. The keep is taken here, when pin= arrives and an entry already is
+    // the prefix (park_keep_target), or in park_slot's hstate mode when the prefix entry parks. A later pin= with another prefix
+    // moves the keep to that prefix's entry; the same prefix again (the next branch) leaves it be
     std::vector<int> pin_prefix;
     void set_pin_prefix(const int* ids, int n) {
         const std::vector<int> want(ids, ids + n);
@@ -3790,22 +3778,7 @@ struct Engine {
         }
         Parked p;
         p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt && !read_ck;
-        // The keep (pin='s prefix, Strata). The usual keep is the prefix entry itself (park_pin_prefix's hstate mode, the
-        // else below). This is the fallback for when it never parked (no chunked read crossed the boundary): the FIRST WHOLE
-        // conversation parked that holds the prefix takes it, when none is kept. pin= usually arrives before the document's
-        // conversation is parked (the first branch's request is what parks it), and set_pin_prefix then finds nothing to
-        // keep: this is where that conversation is kept. A prompt parked as read (at_ckpt) never claims it — the whole
-        // conversation is the durable artifact, and the prompt form parks moments before it. A branch parked later holds the
-        // prefix too but finds the keep taken.
-        if (!hstate) {
-            if (!at_ckpt && !pin_prefix.empty() && h.size() >= pin_prefix.size() &&
-                std::equal(pin_prefix.begin(), pin_prefix.end(), h.begin()) &&
-                std::none_of(park.begin(), park.end(), [](const Parked& q) { return q.keep; }))
-                p.keep = true;
-        } else {
-            // the keep is this entry's (pin='s prefix as an entry of its own): park_find gives it to every branch off the
-            // prefix. A whole conversation that held the keep stays findable, only no longer kept (the prefix entry is the
-            // shorter, more useful one for branches); the clearing happens here, once the entry has its room
+        if (hstate) {   // pin='s prefix as an entry of its own: the only one kept (park_find gives it to every branch off the prefix)
             for (Parked& q : park) q.keep = false;
             p.keep = true;
         }
@@ -3930,7 +3903,7 @@ struct Engine {
     bool park_swap(int i) {
         static const bool on = [] { const char* e = std::getenv("Q4E_PARK_SWAP"); return !(e && std::string(e) == "0"); }();
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
-        if (!on || !kv_tier || !park_cap() || i < 0 || i >= (int) park.size() || park[(size_t) i].pin) return false;
+        if (!on || !kv_tier || !park_cap() || i < 0 || i >= (int) park.size() || park[(size_t) i].pin || park[(size_t) i].keep) return false;
         const std::vector<int> h = slot_hist(0);
         const int na = (int) h.size(), nb = (int) park[(size_t) i].toks.size();
         if (na < pmin || (long) na + nb > MAXPOS) return false;
@@ -3943,7 +3916,7 @@ struct Engine {
         size_t room = park_cap() - park_used;
         for (size_t j = 0; j < park.size(); ++j) {
             const Parked& q = park[j];
-            if ((int) j == i || q.pin || q.prompt) continue;
+            if ((int) j == i || q.pin || q.keep || q.prompt) continue;
             const size_t m = std::min(q.toks.size(), h.size());
             const size_t c = (size_t) (std::mismatch(q.toks.begin(), q.toks.begin() + (long) m, h.begin()).first - q.toks.begin());
             if (c * 10 >= q.toks.size() * 9) room += q.bytes;
@@ -4777,7 +4750,7 @@ class Served : public ServeEngine {
         // pin='s prefix as an entry of its own (Strata): the checkpoint the read's chunk at the boundary took (pin_boundary)
         // becomes a parked entry — rows 0..N and the states at N — that park_find gives every branch off the prefix, kept
         // out of the eviction. Does nothing without pin= or without a checkpoint at the boundary (a short prompt read in
-        // windows has none); the entry is then the whole conversation's keep, as before
+        // windows has none)
         en.park_pin_prefix();
         // windows of TMAX up to the last token, a checkpoint, then the last token alone (the same bits as any split). The last token
         // read alone (the rest kept: a parked prompt back, the same prompt again) checkpoints too when there is none just before it:
