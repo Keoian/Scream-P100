@@ -995,6 +995,31 @@ inline void* hhost(const void* d) {
     const uintptr_t off = (uintptr_t) d - it->first;
     return off < it->second.second ? (void*) (it->second.first + off) : (void*) d;
 }
+// Q4E_PAGEABLE_CCACHE=1: the conversations parked in the park pool (conversation cache) live in ordinary pageable host memory
+// instead of CUDA's page-locked allocation. mmap commits pages only as conversations are parked and the OS can swap them;
+// CUDA copies through this memory take its pageable staging path. Off (unset): the pool is page-locked as before.
+inline bool pageable_ccache() {
+    static const bool on = [] { const char* e = std::getenv("Q4E_PAGEABLE_CCACHE"); return e && std::string(e) == "1"; }();
+    return on;
+}
+// the park pool's bytes for a card: page-locked (cudaHostAllocPortable) unless Q4E_PAGEABLE_CCACHE=1, then pageable anonymous
+// memory (on Q4E_NUMA=1's card node, as host_alloc does for its page-locked allocations)
+uint8_t* ccache_alloc(size_t bytes) {
+    if (!pageable_ccache()) {
+        void* h = nullptr;
+        CK(cudaHostAlloc(&h, bytes, cudaHostAllocPortable));
+        return (uint8_t*) h;
+    }
+    void* h = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (h == MAP_FAILED) throw std::runtime_error("q4e: no pageable host memory for " + std::to_string(bytes) + " bytes");
+    const int node = card_node();
+    if (node >= 0 && node < 256) {
+        unsigned long mask[4] = {};
+        mask[node / 64] |= 1ul << (node % 64);
+        syscall(SYS_mbind, h, bytes, 1 /* MPOL_PREFERRED */, mask, 256ul, 0u);
+    }
+    return (uint8_t*) h;
+}
 // f16 in mapped page-locked host memory, the device's pointer (QSA's raw keys: written a position, read back at most 3 a block)
 __half* hmapped(size_t n) {
     void* h = host_alloc(n * 2, cudaHostAllocMapped | cudaHostAllocPortable);
@@ -3654,7 +3679,7 @@ struct Engine {
         if (!park_pool[0])
             for (auto& kc : k) {
                 CK(cudaSetDevice(kc.dev));
-                park_pool[kc.c] = (uint8_t*) host_alloc(park_cap(), cudaHostAllocPortable);
+                park_pool[kc.c] = ccache_alloc(park_cap());
             }
         // Room (11 Dec, two Hermes agents at once: of 9 prompts of the agent with the shorter conversation, 7 were read again
         // whole, ~35-49 s each, and once the longer one's 128k, 78 s, both thrown out of a pool they fitted in together: first
@@ -5675,11 +5700,14 @@ int serve_main(int argc, char** argv) {
         }
     }
     if (en.k[0].slots.empty()) en.setup_slots(1, slot_ctxs);   // slot 0 alone (its conversations parked and brought back)
-    if (Engine::park_cap())   // the parked conversations' pools now (page-locking them takes a while)
+    if (Engine::park_cap()) {   // the parked conversations' pools now (page-locking them takes a while; pageable with Q4E_PAGEABLE_CCACHE=1)
+        if (pageable_ccache())
+            std::fprintf(stderr, "q4e: Q4E_PAGEABLE_CCACHE=1: parked conversations in pageable host memory\n");
         for (auto& kc : en.k) {
             CK(cudaSetDevice(kc.dev));
-            en.park_pool[kc.c] = (uint8_t*) host_alloc(Engine::park_cap(), cudaHostAllocPortable);
+            en.park_pool[kc.c] = ccache_alloc(Engine::park_cap());
         }
+    }
     {   // (13 Dec, issue #56) what the cards really have left once everything is in: the slots' graphs and the parked pool come after
         // the lines above (on two P100 they took ~150-200 MB a card), and a request needs a little at first use
         size_t fr = SIZE_MAX;
