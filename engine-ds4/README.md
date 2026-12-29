@@ -5,7 +5,8 @@ Our own CUDA engine for two DeepSeek models on two 16 GB P100s, with the experts
 - **V4.1 Flash** (the 1214 release): 552B, 40 layers of 384 experts, 6 a token, as ISTA DASLab's `IQ1_M` GGUF (121 GB), and beside it the Engram
   table, 197B more (111 GB), which stays on the disk. [Its own part of this page](#deepseek-v41-flash).
 
-Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us.
+Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us. Our server talks to the engine over
+[Strata](https://github.com/Niko1221/Strata)'s line protocol.
 
 > ⚠️ **Test build.** We measured it on one machine; one more has run V4.1 Flash since, [without a P100](#other-machines). Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
@@ -148,15 +149,18 @@ The server sees from the file which model it is, and speaks its template and its
   machine, `VNNI=1` or `VNNI=0` says which it is.
 
 ### Other machines
-We have run the real models on two P100 only. One report from another machine, V4.1 Flash on two different cards:
+We have run the real models on one machine with two P100 only. Two reports from others, both with V4.1 Flash:
 
 - **RTX 4070 12 GB + RTX 3060 12 GB** (dexmac221, [#93](https://github.com/Megla123/Scream-P100/issues/93)): `MODEL=v41 ARCH=sm_86 bash build.sh`, no source changes. A Xeon E5-2673 v3 (AVX2, no AVX-512, so the
   cards compute every expert), 128 GB of DDR3, PCIe 3.0 x16 without P2P. With `DS4_RAM_PROBE=0 DS4_LOAD_THREADS=1 DS4_ENGRAM_READERS=8`, 64k of context and chunks of 4,096 it
   page-locked 115 GB and kept 10.9 % of the experts in VRAM: **28.1 tok/s** writing (median of five replies of 250 tokens), 26.9 after a prompt of 3,829 tokens. That prompt was read
   at **423 tok/s** with DSpark loaded. On 12 GB cards the drafter did not pay: it takes slots from the experts (8.6 % left), and writing fell to 25.9. The logits were not compared with
   llama.cpp's there. With the windows' sums exchanged through page-locked RAM (`DS4_XWORDS`, the default since) writing gained 11 %: 27.8 -> 30.8 tok/s in one run.
+- **2x Tesla P100 16 GB with two older Xeons** (sbendhiba, [#101](https://github.com/Megla123/Scream-P100/issues/101)): 2x E5-2690 v4 (AVX2, no AVX-512, so the cards compute every expert), 128 GB of DDR4, P2P at
+  9.7 GB/s. With DSpark and 64k of context 16 % of the experts fit in VRAM. At 125 W a card it wrote code at **37.6 tok/s**, an essay at 32.3 and reasoning at 37.9 (250 tokens each) and read a new prompt of 16,384 tokens at **969 tok/s**.
+  At 175 W: 36.1, 32.4 and 38.1 in writing, 1,073 on the same prompt and 1,162 on one of 30,855 tokens. 115 GB page-locked in 128 GB of RAM needed `kho=off` (above).
 
-Until 25 Dec the CPU's files were always compiled for AVX-512: on this Xeon the program ended with SIGILL before its first line.
+Until 25 Dec the CPU's files were always compiled for AVX-512: on the E5-2673 v3 the program ended with SIGILL before its first line.
 
 ## Try it
 ```bash
@@ -226,6 +230,7 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_SLOTS` / `DS4_VRAM_KEEP_MIB` | what fits / 150 | expert slots a card; VRAM left free |
 | `DS4_Q5` | 1, `sm_60` builds: 0 | matrices that are Q5_K in the file stay at 6 bits a weight instead of Q8_0's 8.5; the memory goes to expert slots |
 | `DS4_P2P`, `DS4_OUT4`, `DS4_FUSE` | 1 | 0: through host memory; the output in 8 bits; separate join kernels |
+| `DS4_READ_POWER` / `_BASE` / `_CMD` | off / 125 / `sudo -n nvidia-smi -pl` | `W[:MIN]`: raise the cards' power limit to `W` while a prompt read of `MIN`+ tokens (default 4096) runs, back 2 s after (shared marker with the other engines) |
 | `DS4_XWORDS` | 1 | how two cards exchange a window's sums: words that the kernels themselves store and wait for, card to card or, without P2P, through page-locked RAM; 0: copies by the driver |
 | `DS4_EFFORT`, `DS4_TEMP`, `DS4_TOP_P` | high, 0.6, 0.95 | the server's defaults (ours, not DeepSeek's recommendation) |
 

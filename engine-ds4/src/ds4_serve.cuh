@@ -264,6 +264,7 @@ struct Serve : q4e::ServeEngine {
         int next = -1, nx[TW];
         const int TC = E.cards[0].pf.TC;
         if ((int) E.toks.size() + n > E.ctx) throw std::runtime_error("the prompt is longer than the context");
+        ReadPower::Hold more(TC && n >= chunk_min ? n : 0);
         for (int i = 0; i < n;) {
             const int left = n - i, T = TC && left >= chunk_min ? std::min(left, TC) : std::min(left, wmax);
             if (T > wmax) {

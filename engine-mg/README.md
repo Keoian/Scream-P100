@@ -5,7 +5,8 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
 - The model is a dense 30B in the `muse-glimmer` GGUF, with INT4 weights stored losslessly as Q4_K.
 - The math follows llama.cpp's `src/models/muse-glimmer.cpp`.
 - Meta's DFlash 2 drafter for the model runs on the cards too. A reply is the same with it and without it, only faster.
-- It comes with an OpenAI-compatible server that keeps conversations and reads only what a new turn adds.
+- It comes with an OpenAI-compatible server that keeps conversations and reads only what a new turn adds. It talks to the engine over
+  [Strata](https://github.com/Niko1221/Strata)'s line protocol, and the speed graphs on its monitor page come from Strata too.
 
 ## Speed (22 Dec 2026)
 
@@ -227,6 +228,9 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
   ([issue 103](https://github.com/Megla123/Scream-P100/issues/103)) and sent the repair and a second, independent check of the finished
   registers (`tools/sassfix_hazards.py`). We had never seen a wrong answer from it, but there was no guarantee. The repair costs some of the gain: over this
   engine's 28 kernels 13,559 conflicts now become 3,484 (2,834 before).
+- **`tools/sassperm.py`** (28 December 2026, used by `m5n` so far) runs behind it for kernels whose 128 registers are all taken: a one-to-one renumbering of the
+  whole kernel, so every value keeps a register of its own and every order, barrier and stall means what it meant. It also sets operand cache flags (`.reuse`) that
+  ptxas leaves out ([what it brought](../engine-m5n/README.md#how-it-works)).
 
 ## Serving (`serve/`)
 

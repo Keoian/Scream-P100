@@ -2,7 +2,8 @@
 
 [← back to the README](../README.md) · Everything about the port in one place: numbers, each model, install by hand, switches, other machines, limits.
 
-This guide is about `strata-split-2`. The engines we wrote from scratch have guides of their own: **q4e**, Qwen4-35B-A3B's
+This guide is about `strata-split-2`, our P100 port of **[Strata](https://github.com/Niko1221/Strata)**'s split engine and the one this
+project started with. The engines we wrote later have guides of their own: **q4e**, Qwen4-35B-A3B's
 default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md);
 `mg` for Muse Glimmer 1.5, [engine-mg/README.md](../engine-mg/README.md); `m5n` for Mistral 5 Nano,
 [engine-m5n/README.md](../engine-m5n/README.md); `ds4` for DeepSeek V4 Flash and V4.1 Flash, a test build,
@@ -1940,7 +1941,8 @@ python3 tune/tune.py --data /data/flash-next --screen           # 2-3 hours, one
 
 ## Credits and license
 
-- **Strata** by Niko1221 and the Strata contributors (MIT): the engine this is built from, its server and tools.
+- **Strata** by Niko1221 and the Strata contributors (MIT): where this project started: the engine `strata-split-2` is built from, its
+  server (which also runs q4e), its tools, picture encoder and line protocol. Thank you.
 - **sFNX** by John Fink (MIT, https://github.com/johnfink8/sfnx): the split-every-layer engine Strata ported.
 - **ggml / llama.cpp** by the ggml authors (MIT): the GPU block formats and dot products; `engine/src/iq3s_x.cuh` is made
   from its `vecdotq.cuh`.

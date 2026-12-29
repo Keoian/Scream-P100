@@ -205,6 +205,12 @@ class Tok:
         self.p = None
 
     def ids(self, text, bos):
+        s = self.csv(text, bos)[1]
+        return [int(x) for x in s.split(b",")] if s else []
+
+    def csv(self, text, bos):
+        """The text's token ids as the engine's GEN line takes them: (how many, b"ID,ID,..."). 27 Dec: m5n_tok keeps the ids of the pieces it has
+        seen, and nothing here goes over them one by one (a 25k prompt of a running conversation: 150-300 ms -> a few)."""
         b = text.encode("utf-8")
         with self.lock:
             if self.p is None or self.p.poll() is not None:
@@ -215,12 +221,18 @@ class Tok:
                 ready = self.p.stdout.readline()
                 if not ready.startswith(b"ready"):
                     raise RuntimeError("m5n_tok did not start")
-            self.p.stdin.write(f"{len(b)} {1 if bos else 0}\n".encode() + b)
+            self.p.stdin.write(f"{len(b)} {1 if bos else 0} t\n".encode() + b)
             self.p.stdin.flush()
             ans = self.p.stdout.readline().split()
+            if ans and ans[0] == b"okt":
+                n, k = int(ans[1]), int(ans[2])
+                out = self.p.stdout.read(k + 1)[:k]
+                if len(out) != k:
+                    raise RuntimeError("m5n_tok: a short answer")
+                return n, out
         if not ans or ans[0] != b"ok":
             raise RuntimeError("m5n_tok: " + b" ".join(ans[:8]).decode("utf-8", "replace"))
-        return [int(x) for x in ans[1:]]
+        return len(ans) - 1, b",".join(ans[1:])   # (an m5n_tok built before 27 Dec)
 
 
 TOK = Tok()
@@ -388,24 +400,29 @@ VIS = None
 
 
 def prompt_ids(text, pics):
-    """The rendered prompt's token ids; with pictures also their bytes in prompt order and their keys (img_keys: a hash of each picture's
-    bytes, so a later turn's prefix matches without its rows)."""
+    """The rendered prompt's token ids (how many, b"ID,ID,..."); with pictures also their bytes in prompt order and their keys (img_keys: a hash
+    of each picture's bytes, so a later turn's prefix matches without its rows)."""
     if not pics:
-        return TOK.ids(text, True), None, None
+        return TOK.csv(text, True), None, None
     if VIS is None:
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
-    ids, datas, keys = [], [], []
+    n, ids, datas, keys = 0, [], [], []
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
-                ids += TOK.ids(piece, j == 0)
+                k, s = TOK.csv(piece, j == 0)
+                if k:
+                    n += k
+                    ids.append(s)
         else:
             pic = VIS.prepare(pics[int(piece)])
-            ids += [IMG_PAD] * pic.n + pic.post
+            cells = [IMG_PAD] * pic.n + pic.post
+            n += len(cells)
+            ids.append(",".join(map(str, cells)).encode())
             datas.append(pics[int(piece)])
             keys.append(pic.sha[:16])
-    return ids, datas, keys
+    return (n, b",".join(ids)), datas, keys
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
@@ -440,7 +457,7 @@ class Engine:
         os._exit(1)
 
     def send(self, s):
-        self.p.stdin.write((s + "\n").encode())
+        self.p.stdin.write((s if isinstance(s, bytes) else s.encode()) + b"\n")
         self.p.stdin.flush()
 
     def line(self, timeout):
@@ -477,9 +494,7 @@ def gen_line(ids, mx, body, emb=None, keys=None):
     num("presence_penalty", "penalty_present")
     num("repeat_last_n", "penalty_last_n", int)
     num("seed", "seed", int)
-    if emb:
-        return f"GENI {mx} {' '.join(kv)} {emb} {','.join(map(str, ids))}".replace("  ", " ")
-    return f"GEN {mx} {' '.join(kv)} {','.join(map(str, ids))}".replace("  ", " ")
+    return " ".join(["GENI" if emb else "GEN", str(mx)] + kv + ([emb] if emb else [])).encode() + b" " + ids
 
 
 # ------------------------------------------------------------------ the reply: reasoning, content, tool calls
@@ -703,7 +718,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            ids, used, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
+            (n_ids, ids), used, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -711,9 +726,9 @@ class H(BaseHTTPRequestHandler):
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         t_tok = time.time() - t0
-        room = A.ctx - len(ids) - 1 - ENGINE_SPARE
+        room = A.ctx - n_ids - 1 - ENGINE_SPARE
         if room < 1:
-            return self._send(400, {"error": {"message": f"prompt of {len(ids)} tokens exceeds the context of {A.ctx}",
+            return self._send(400, {"error": {"message": f"prompt of {n_ids} tokens exceeds the context of {A.ctx}",
                                               "type": "exceed_context_size_error"}})
         try:
             mx = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
@@ -743,7 +758,7 @@ class H(BaseHTTPRequestHandler):
                     raise TimeoutError("timed out waiting for the engine")
                 service()
                 acquired = LOCK.acquire(timeout=1)
-            STATE.update(busy=True, n_total=len(ids), n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
+            STATE.update(busy=True, n_total=n_ids, n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
             if used:
                 emb = VIS.embeddings(used, service)
@@ -810,18 +825,18 @@ class H(BaseHTTPRequestHandler):
             # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <acc> <off> <reused>
             n, prompt_ms, decode_ms, fin, reused = int(done[1]), float(done[3]), float(done[4]), done[5], int(done[8])
             finish = "tool_calls" if calls else ("stop" if fin == "stop" else "length" if fin == "length" else "stop")
-            read = len(ids) - reused
+            read = n_ids - reused
             timings = {"prompt_n": read, "cache_n": reused, "prompt_ms": prompt_ms, "prompt_per_second": read / max(prompt_ms / 1000, 1e-9),
                        "predicted_n": n, "predicted_ms": decode_ms, "predicted_per_second": n / max(decode_ms / 1000, 1e-9),
                        "draft_n": 0, "draft_n_accepted": 0}
-            usage = {"prompt_tokens": len(ids), "completion_tokens": n, "total_tokens": len(ids) + n,
+            usage = {"prompt_tokens": n_ids, "completion_tokens": n, "total_tokens": n_ids + n,
                      "prompt_tokens_details": {"cached_tokens": reused}}
             TOTALS["prompt_tokens"] += read
             TOTALS["prompt_seconds"] += prompt_ms / 1000
             TOTALS["cached_tokens"] += reused
             TOTALS["predicted"] += n
             TOTALS["predicted_seconds"] += decode_ms / 1000
-            print(f"m5n_server: request: prompt {len(ids)} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
+            print(f"m5n_server: request: prompt {n_ids} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
                   f"tokenize {1000 * t_tok:.0f} ms, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
                   f"{len(calls)} tool calls, {fin}", file=sys.stderr, flush=True)
             if stream:

@@ -16,8 +16,10 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/hy41build.XXXXXX"); trap 'rm -rf "$W"' EXIT
 F="-O3 -std=c++17 -arch=$ARCH -ccbin $CXX -diag-suppress 177 -lineinfo ${NVFLAGS:-}"
 O=
 if [ "$MAIN" = src/hy41.cu ]; then
-  # the processor's experts need AVX-512 code; whether the machine has it is checked when the engine starts
-  "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:--mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mbmi2 -mprefer-vector-width=256} -c "$D/src/hy41_cpu.cpp" -o "$W/cpu.o" & P1=$!
+  # the processor's experts: AVX-512 code, or AVX2 on a machine without it (AVX2=1 / AVX2=0: a build for another machine). The engine checks at the start
+  if [ -z "${AVX2:-}" ]; then AVX2=0; for f in avx512f avx512bw avx512dq avx512vl; do grep -qw "$f" /proc/cpuinfo || AVX2=1; done; fi
+  [ "$AVX2" = 1 ] && CF="-mavx2 -mfma -mf16c -mbmi2" || CF="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mbmi2 -mprefer-vector-width=256"
+  "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:-$CF} -c "$D/src/hy41_cpu.cpp" -o "$W/cpu.o" & P1=$!
   "$CXX" -O2 -std=c++17 -c "$D/src/gguf_min.cpp" -o "$W/gguf.o" & P2=$!
   "$CXX" -O2 -std=c++17 -c "$D/src/q4e_serve.cpp" -o "$W/serve.o" & P3=$!
   O="$W/cpu.o $W/gguf.o $W/serve.o"

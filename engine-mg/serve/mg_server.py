@@ -18,6 +18,8 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
   by the tool's schema). <|eot|> or <|end_of_text|> ends the turn.
 - Effort: reasoning_effort or chat_template_kwargs.reasoning_effort; none / minimal / low -> low, medium -> medium, high -> high,
   xhigh / max -> xhigh; none given: MG_EFFORT (high; the template's own default is xhigh).
+- Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server; none given: no date line (the
+  server stamps no date of its own: a date that changes in the head made the first request after midnight read it all again, #112).
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: the GGUF's (temperature 1.0, top_p 0.95,
   top_k 64; MG_TEMP, MG_TOP_P, MG_TOP_K).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
@@ -81,6 +83,7 @@ EOS, T_EOM, T_EOT, T_START, T_MESSAGE = 200001, 200007, 200008, 200022, 200023
 EFFORT = {"none": "low", "off": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
           "max": "xhigh", "maximum": "xhigh"}
 EFFORT_DEFAULT = os.environ.get("MG_EFFORT", "high")
+CURRENT_DATE_DEFAULT = os.environ.get("MG_CURRENT_DATE", "")
 TEMP_DEFAULT = float(os.environ.get("MG_TEMP", "1.0"))
 TOP_P_DEFAULT = float(os.environ.get("MG_TOP_P", "0.95"))
 TOP_K_DEFAULT = int(os.environ.get("MG_TOP_K", "64"))
@@ -189,14 +192,23 @@ def effort_of(body):
     return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")
 
 
-def render(messages, tools, effort, bos="", response_format=None):
+def date_of(body):
+    v = (body.get("chat_template_kwargs") or {}).get("current_date")
+    return v if isinstance(v, str) and v.strip() else None
+
+
+def render(messages, tools, effort, bos="", response_format=None, current_date=None):
     tl = []
     for t in tools or []:
         if isinstance(t, dict) and t.get("type", "function") == "function":
             fn = t.get("function", t)
             tl.append({"type": "function", "function": {"name": fn.get("name"), "description": fn.get("description") or "",
                                                          "parameters": fn.get("parameters") or {}}})
+    if current_date is None:
+        current_date = CURRENT_DATE_DEFAULT
     kw = {"response_format": response_format} if isinstance(response_format, dict) else {}
+    if isinstance(current_date, str) and current_date.strip():
+        kw["current_date"] = current_date.strip()
     return TMPL.render(messages=clean_messages(messages), tools=tl or None, reasoning_effort=effort, bos_token=bos,
                        add_generation_prompt=True, **kw)
 
@@ -1050,7 +1062,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/tokenize":
                 return self._send(200, {"tokens": TOK.ids(body.get("content") or "", bool(body.get("add_special")))})
             if path == "/apply-template":
-                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"))})
+                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), date_of(body))})
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         if path in ("/v1/chat/completions", "/chat/completions"):
@@ -1064,7 +1076,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format")), pics)
+            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format"), date_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:

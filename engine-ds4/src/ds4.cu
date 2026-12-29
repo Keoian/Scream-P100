@@ -10,6 +10,7 @@
 #include "ds4_cpub.hpp"
 #include "ds4_ram.hpp"
 #include "ds4_quant.hpp"
+#include "ds4_power.hpp"
 #include "ds4_kern.cuh"
 #include "ds4_pf.cuh"
 #ifdef DS41
@@ -54,6 +55,7 @@ static void quit_with(int rc) {
     if (once.exchange(true)) for (;;) pause();
     // a thread that crashed inside the driver's library may hold its lock for good: then the process ends without giving the RAM back
     std::thread([rc] { std::this_thread::sleep_for(std::chrono::seconds(60)), std::_Exit(rc); }).detach();
+    ds4::ReadPower::get().end();
     if (g_release) g_release();
     std::fflush(stdout), std::fflush(stderr);
     std::_Exit(rc);
@@ -1050,6 +1052,7 @@ struct Engine {
             tables(K);
             buffers(K);
         }
+        ReadPower::get().at_start();
         if (!a.virt) inboxes();
         const double t1 = now_s();
         // the experts' halves in page-locked RAM
@@ -3707,6 +3710,7 @@ int main(int argc, char** argv) {
             double t0 = now_s();
             size_t p = 0;
             const size_t head = ids.size() - std::min(ids.size(), (size_t) num("tail", 0));   // tail=N: the last N tokens by windows
+            std::unique_ptr<ReadPower::Hold> more(new ReadPower::Hold(chunk ? (int) head : 0));
             for (; chunk && p < head; p += std::min(head - p, (size_t) chunk)) {
                 const int T = (int) std::min(head - p, (size_t) chunk);
                 next[0] = E.run_chunk(ids.data() + p, T, (int) (head - p) - T);
@@ -3716,6 +3720,7 @@ int main(int argc, char** argv) {
                 E.run(ids.data() + p, T, next);
                 next[0] = next[T - 1];
             }
+            more.reset();
             double dt = now_s() - t0;
             std::fprintf(stderr, "ds4: %zu tokens read in %.2f s (%.1f tok/s), next token %d; expert hits %ld, misses %ld (%ld on the CPU, %ld filled behind)\n", ids.size(),
                          dt, ids.size() / dt, next[0], E.cache.hits, E.cache.misses, E.cache.cpu, E.cache.fills);

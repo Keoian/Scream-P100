@@ -6,7 +6,8 @@
 #
 # The sm_60 build runs engine-mg/tools/sassfix.py between ptxas and fatbinary: it takes the register bank conflicts out of the FP16
 # read's products (the same instructions, other register numbers; read back and compared), so the results keep every bit. A few minutes
-# more the first time (the plans are kept in ~/.cache/sassfix). M5N_SASSFIX=0, or no python3: plain nvcc. SASSFIX=FILE: the tool's place.
+# more the first time (the plans are kept in ~/.cache/sassfix). sassperm.py behind it renumbers
+# registers over a whole kernel where sassfix.py finds no free ones, and sets reuse flags ptxas left out. M5N_SASSFIX=0, or no python3: plain nvcc. SASSFIX=FILE: the tool's place.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-$D/m5n}
@@ -26,10 +27,10 @@ steps() {
   else   # nvcc's own steps with one more behind ptxas
     mkdir -p "$W/k"; cd "$W/k"
     nvcc $F --keep --keep-dir "$W/k" --dryrun -c -o "$W/m5n.o" "$D/src/m5n.cu" 2>&1 | sed -n 's/^#\$ //p' > "$W/steps.sh"
-    awk -v py="$PY" -v fix="$FIX" -v names="${M5N_SASSFIX_KERNELS:-k_hgc,k_hg3,k_moe_up64,k_moe_half2}" '
+    awk -v py="$PY" -v fix="$FIX" -v perm="$(dirname "$FIX")/sassperm.py" -v pnames="${M5N_SASSPERM_KERNELS:-k_hg3,k_moe_up64,k_moe_half2}" -v rnames="${M5N_REUSE_KERNELS:-k_hg3,k_moe_up64,k_moe_half2,k_moe_dns}" -v names="${M5N_SASSFIX_KERNELS:-k_hgc,k_hg3,k_moe_up64,k_moe_half2,k_hgs,k_up_few,k_dn_few}" '
       /^[A-Za-z_][A-Za-z_0-9]*=/ { p = index($0, "="); v = substr($0, p + 1); gsub(/"/, "\\\"", v); print "export " substr($0, 1, p) "\"" v "\""; next }
       { print $0 " || exit 1" }
-      /(^|[ \/"])ptxas / { if (match($0, /-o "[^"]+\.cubin"/)) { c = substr($0, RSTART + 4, RLENGTH - 5); print py " \"" fix "\" \"" c "\" \"" c ".fix\" " names " && mv \"" c ".fix\" \"" c "\" || exit 1" } }
+      /(^|[ \/"])ptxas / { if (match($0, /-o "[^"]+\.cubin"/)) { c = substr($0, RSTART + 4, RLENGTH - 5); print py " \"" fix "\" \"" c "\" \"" c ".fix\" " names " && " py " \"" perm "\" \"" c ".fix\" \"" c "\" " pnames " \"" rnames "\" || exit 1" } }
     ' "$W/steps.sh" > "$W/steps2.sh"
     grep -q "$FIX" "$W/steps2.sh" || { echo "error: no ptxas step found for sassfix (M5N_SASSFIX=0 builds without it)"; exit 1; }
     SASSFIX_QUIET=1 SASSFIX_CACHE="${SASSFIX_CACHE:-$HOME/.cache/sassfix}" bash "$W/steps2.sh"
