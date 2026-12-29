@@ -1516,11 +1516,17 @@ struct Reader {
         }
         d2_from = std::max(pos0, pos0 + n - D2WIN);
         int prev = -1, ps = 0;   // the chunk before: its end (tokens), its set
+        // pin='s prefix end inside this read (pin=): the chunk that would cross it ends there and a host checkpoint is
+        // taken there (Strata's checkpoint at the boundary); -1: this read does not pass it
+        const int pe = en.pin_boundary(ids, n, pos0);
         for (int i = 0; i < n;) {
-            const int T = std::min(TM, n - i), s = nchunk & 1;
+            int T = std::min(TM, n - i);
+            if (pe > 0 && pos0 + i < pe && pe < pos0 + i + T) T = pe - (pos0 + i);
+            const int s = nchunk & 1;
             chunk(ids + i, T, pos0 + i);
-            const int ce = Engine::ckp_every();   // a host checkpoint at the chunk that crosses a multiple of ce positions
-            if (ce > 0 && (pos0 + i + T) / ce > (pos0 + i) / ce) en.save_hckpt();
+            const int ce = Engine::ckp_every();   // a host checkpoint at the chunk that crosses a multiple of ce positions,
+            if ((pe > 0 && pos0 + i + T == pe) || (ce > 0 && (pos0 + i + T) / ce > (pos0 + i) / ce))   // or at pin='s boundary
+                en.save_hckpt();
             collect();
             i += T;
             if (prev >= 0) {
