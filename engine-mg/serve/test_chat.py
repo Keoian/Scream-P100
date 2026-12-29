@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """test_chat.py URL: a plain question, a stream, the next turn (prefix reuse), a tool call, against mg_server."""
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -9,7 +10,10 @@ U = sys.argv[1].rstrip("/")
 
 
 def post(body, stream=False):
-    req = urllib.request.Request(U + "/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
+    hdr = {"Content-Type": "application/json"}
+    if os.environ.get("MG_API_KEY"):   # a server started with --api-key
+        hdr["Authorization"] = "Bearer " + os.environ["MG_API_KEY"]
+    req = urllib.request.Request(U + "/v1/chat/completions", json.dumps(body).encode(), hdr)
     t = time.time()
     with urllib.request.urlopen(req, timeout=900) as r:
         if not stream:

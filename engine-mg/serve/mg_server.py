@@ -31,6 +31,7 @@ import base64
 import codecs
 import collections
 import ctypes
+import hmac
 import json
 import os
 import queue
@@ -69,11 +70,32 @@ ap.add_argument("--vis-gpu-mib", type=int, default=int(os.environ.get("MG_VIS_GP
 ap.add_argument("--vis-pin", action="store_true", default=os.environ.get("MG_VIS_PIN", "").lower() in ("1", "true", "yes", "on"),
                 help="keep the projector file (--mmproj) locked in RAM (mlock), so every encoder start reads its weights from memory instead of "
                      "the disk; costs the file's size in locked RAM (1.7 GB for Glimmer's). Off: the page cache may drop it between pictures")
+ap.add_argument("--api-key", default=os.environ.get("MG_API_KEY", ""),
+                help="require this key on every endpoint but /health and the monitor page (Authorization: Bearer KEY, or x-api-key: KEY); "
+                     "several keys separated by commas. Also $MG_API_KEY")
+ap.add_argument("--api-key-file", default=os.environ.get("MG_API_KEY_FILE", ""),
+                help="the key from a file: its first line that is not empty or a # comment (the key stays out of the command line and the "
+                     "environment). Also $MG_API_KEY_FILE")
 ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("MG_VIS_THREADS", "14")))
 ap.add_argument("--vis-max-tokens", type=int, default=int(os.environ.get("MG_VIS_MAX_TOKENS", "1024")),
                 help="a picture's most encoder rows (a bigger one is scaled down: the CPU encode takes about 112 ms a row)")
 ap.add_argument("--no-webui", action="store_true")
 A, _unknown = ap.parse_known_args()
+
+
+def _api_keys():
+    raw = A.api_key
+    if A.api_key_file:
+        with open(A.api_key_file, encoding="utf-8") as f:
+            raw = next((l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")), "")
+        if not raw:
+            raise SystemExit(f"mg_server: --api-key-file {A.api_key_file} holds no key")
+    return [k.strip() for k in raw.split(",") if k.strip()]
+
+
+API_KEYS = _api_keys()
+print("mg_server: " + ("an API key is required on everything but /health and the monitor page" if API_KEYS else
+                        "no API key: anyone who can reach the port can use the model"), file=sys.stderr, flush=True)
 
 import gguf  # noqa: E402  (llama.cpp's gguf-py, in the venv that runs this)
 import jinja2  # noqa: E402
@@ -987,6 +1009,17 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _authorized(self):
+        if not API_KEYS:
+            return True
+        a = self.headers.get("Authorization") or ""
+        given = [a[7:].strip() if a[:7].lower() == "bearer " else "", (self.headers.get("x-api-key") or "").strip()]
+        return any(g and hmac.compare_digest(g.encode(), k.encode()) for g in given for k in API_KEYS)
+
+    def _deny(self):
+        self.close_connection = True   # (a request body may be left unread)
+        return self._send(401, {"error": {"message": "Invalid API Key", "type": "authentication_error", "code": 401}})
+
     def _send(self, code, obj, ctype="application/json"):
         b = obj.encode() if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
@@ -1027,6 +1060,8 @@ class H(BaseHTTPRequestHandler):
             if not STATE["ready"]:
                 return self._send(503, {"status": "loading", "loaded": False, "error": {"message": "Loading model", "code": 503}})
             return self._send(200, {"status": "ok"})
+        if not self._authorized():
+            return self._deny()
         if path == "/props":
             return self._send(200, {"default_generation_settings": {"n_ctx": A.ctx, "params": {"temperature": TEMP_DEFAULT}},
                                     "total_slots": 1, "model_path": A.model, "model_alias": A.alias, "chat_template": TEMPLATE,
@@ -1054,6 +1089,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
+        if not self._authorized():
+            return self._deny()
         try:
             body = self._body()
         except Exception as ex:

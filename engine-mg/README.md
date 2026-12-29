@@ -363,6 +363,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_VIS_GPU_BORROW` (server), `--vis-gpu-borrow` | -1 | N: pictures on card N of the engine itself, with VRAM it lends; -1: off |
 | `MG_VIS_GPU_MIB` (server), `--vis-gpu-mib` | 2560 | MiB free that `--vis-gpu-borrow` asks for |
 | `MG_VIS_PIN` (server), `--vis-pin` | off | the projector copied into locked RAM at start, for the encoder's every start |
+| `MG_API_KEY` (server), `--api-key` | none | the key every endpoint but `/health` and the monitor page asks for (`Authorization: Bearer KEY` or `x-api-key: KEY`; several separated by commas) |
+| `MG_API_KEY_FILE` (server), `--api-key-file` | none | the key from a file's first line that is not empty or a `#` comment (out of the command line and the environment) |
 
 Tried and left off:
 
