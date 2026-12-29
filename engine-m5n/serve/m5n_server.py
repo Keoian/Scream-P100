@@ -419,13 +419,13 @@ VIS = None
 
 def prompt_ids(text, pics):
     """The rendered prompt's token ids (how many, b"ID,ID,..."); with pictures also their bytes in prompt order and their keys (img_keys: a hash
-    of each picture's bytes, so a later turn's prefix matches without its rows)."""
+    of each picture's bytes, so a later turn's prefix matches without its rows), and a per-request image pad."""
     if not pics:
-        return TOK.csv(text, True), None, None
+        return TOK.csv(text, True), None, None, None
     if VIS is None:
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
-    n, ids, datas, keys = 0, [], [], []
+    n, ids, datas, keys, spans = 0, [], [], [], []
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
@@ -435,12 +435,26 @@ def prompt_ids(text, pics):
                     ids.append(s)
         else:
             pic = VIS.prepare(pics[int(piece)])
+            spans.append((len(ids), pic.n, pic.post))
             cells = [IMG_PAD] * pic.n + pic.post
             n += len(cells)
             ids.append(",".join(map(str, cells)).encode())
             datas.append(pics[int(piece)])
             keys.append(pic.sha[:16])
-    return (n, b",".join(ids)), datas, keys
+    # A literal default-pad token in ordinary text must not become an image.
+    # Choose an unused valid id and replace only the recorded picture runs.
+    used = bytearray(len(TOKS))
+    for s in ids:
+        for t in (s.split(b",") if s else []):
+            v = int(t)
+            if 0 <= v < len(used):
+                used[v] = 1
+    pad = next((i for i in range(len(TOKS)) if i != IMG_PAD and not used[i]), None)
+    if pad is None:
+        raise RuntimeError("no unused token id for GENI image pads")
+    for at, count, post in spans:
+        ids[at] = ",".join(map(str, [pad] * count + post)).encode()
+    return (n, b",".join(ids)), datas, keys, pad
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
@@ -488,8 +502,10 @@ class Engine:
 ENGINE = None
 
 
-def gen_line(ids, mx, body, emb=None, keys=None):
+def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
     kv = [f"img_keys={','.join(keys)}"] if emb else []
+    if emb and img_pad is not None:
+        kv.append(f"img_pad={img_pad}")
 
     def num(key, name, conv=float):
         v = body.get(key)
@@ -736,7 +752,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            (n_ids, ids), used, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
+            (n_ids, ids), used, keys, img_pad = prompt_ids(render(msgs, tools, effort_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -780,7 +796,7 @@ class H(BaseHTTPRequestHandler):
             STATE["requests"] += 1
             if used:
                 emb = VIS.embeddings(used, service)
-            ENGINE.send(gen_line(ids, mx, body, emb, keys))
+            ENGINE.send(gen_line(ids, mx, body, emb, keys, img_pad))
             sent = True
             pp = Parts()
             think, content, calls = [], [], []
