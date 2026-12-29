@@ -754,6 +754,21 @@ Three things the knobs do not say:
   the oldest still goes first). The pool's size is the main lever: a conversation that must not be thrown out has to
   stay within reach of one of the cards' slots.
 
+### A shared prefix kept parked (`pin=`, stein3's #54)
+
+Many short questions on one long document: the document's tokens are the same start of every prompt, but a parked conversation
+helps only a prompt that starts with all of it, its first question and answer too. A request may therefore name the shared part.
+Through Strata's server it is `"strata_prefix": {"messages": 1}` (the first message is the prefix), on the engine's own line `pin=N`
+(the first N tokens).
+
+- **What the engine does:** the read that passes the prefix's end stops a chunk there and takes a checkpoint, and the prefix is parked
+  as an entry of its own. Every later question on it reads only its own tokens, whatever used the slot in between.
+- **One prefix is kept.** Its entry is not thrown out and not swapped; a `pin=` with another prefix moves the keep there. The
+  conversations that start from it go out by age like any other.
+- **The pool has to hold it:** ~15 KB a token a card. In a pool with room for little more than the prefix, the other conversations are
+  not parked (the log says so) and are read again.
+- **Requests without it** are parked and read as before.
+
 ### Swapped, not thrown out (17 Dec 2026)
 
 Three Hermes agents with conversations of 330-390k tokens each and a pool of 12000 MiB a card: two parked conversations fit, and
@@ -1021,6 +1036,11 @@ above and `Q4E_CKP_EVERY=4096`), through Strata's server, one binary:
 
 Standalone, a 15.4k read took 19.48 -> 18.0 s and a 62k read 80.7 -> 71.9 s. Writing is unchanged. On the P100 an f16 cuBLAS
 GEMM read only 3.5 % faster at a KL of 0.063, so the P100 build has no such switch.
+
+**Two Tesla P40 (sm_61)**, measured by spamferkel on 27 Dec 2026 (200 W a card, UD-Q4_K_XL, four slots, 384k), the same sources
+with and without `CUBLAS=1`: reading 1,153 -> 1,223 tok/s at 39k tokens and 1,119 -> 1,185 at 140k (+6 %; +2.7 % on the first read
+after a load), 155 MB more a card, writing unchanged. Not the same bits: one 15k-token read gave a different answer from about the
+24th token on.
 
 ## Limits
 

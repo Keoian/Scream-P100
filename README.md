@@ -566,9 +566,10 @@ writing and 490 reading a 53k prompt on two cards ([docs/INKLING2-P5000.md](docs
 Muse Glimmer 1.5's and Mistral 5 Nano's engines also have P5000 builds: `bash engine-mg/build.sh --p5000`
 (`build-p5000/mg`, f32 decode tiles, f32 prompt GEMM `k_gemm32`, f32 reading attention; `MG_PF_F16=1` / `MG_FA=1` /
 `MG_DOT=2` select the P100's f16 kernels for comparison) and `bash engine-m5n/build.sh --p5000` (`build-p5000/m5n`; its
-kernels are f32 throughout, so only the target changes). Neither has been run on the full model on P5000s yet, so no
-P5000 speeds are listed ([engine-mg/README.md](engine-mg/README.md#quadro-p5000-16-gb-sm_61),
-[engine-m5n/README.md](engine-m5n/README.md#quadro-p5000-16-gb-sm_61)).
+kernels are f32 throughout, so only the target changes). mdh-technics ran both with the full model on two P5000s on 22 Dec 2026:
+the two rows in the table above ([engine-mg/README.md](engine-mg/README.md#quadro-p5000-16-gb-sm_61),
+[engine-m5n/README.md](engine-m5n/README.md#quadro-p5000-16-gb-sm_61)). `engine-ds4` and `engine-hy41` build with `--p5000` too
+([docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb)).
 
 ### Two Quadro K6000 12 GB (Kepler)
 
