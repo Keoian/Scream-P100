@@ -137,6 +137,16 @@ The server sees from the file which model it is, and speaks its template and its
 - **Another conversation in between**: the one the cards hold is parked in RAM (its compressed rows, V4.1: 3.1 KB a token, and up to six copies of the short
   rings) and comes back with its next turn, byte for byte (`DS4_PARK_MIB`).
 
+## Opt-in 3 or 4 cards (`NCARD`)
+Two cards (`NCARD=2`) remain the default and keep the exact same exchange, split, and reduction order. Pass `NCARD=3` (DeepSeek V4.1 Flash) or `NCARD=4` (V4 / V4.1; compiled only so far, not yet run on four cards) to `build.sh` to compile a multi-card build:
+
+```bash
+MODEL=v41 NCARD=3 bash engine-ds4/build.sh engine-ds4/ds41_3c
+DS4_BIN=$PWD/engine-ds4/ds41_3c CUDA_VISIBLE_DEVICES=0,1,2 bash engine-ds4/serve/run_server.sh --model ... -c 65536
+```
+
+With `NCARD != 2`, the engine uses driver-staged exchanges between cards (direct inbox words stay `NCARD=2` only) and pads uneven head/output groups cleanly.
+
 ## What it needs
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
 - **128 GB of RAM.** 93 GB of it is page-locked for the experts, so 96 GB is not enough. The engine

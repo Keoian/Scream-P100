@@ -18,8 +18,8 @@ __global__ void __launch_bounds__(BN) k_step41(HcIn I, float* __restrict__ st, c
     float w[24], full[PN], y[PN], ss = 0.f, sq = 0.f;
 #pragma unroll
     for (int i = 0; i < 24; ++i) w[i] = __ldg(hw + t * HWN + i);
-    if (I.p0) {
-        const float* p = I.p0 + t * N + tid;
+    if (I.p[0]) {
+        const float* p = I.p[0] + t * N + tid;
         if (I.in) {
             float mine[PN];
 #pragma unroll
@@ -50,9 +50,13 @@ __global__ void __launch_bounds__(BN) k_step41(HcIn I, float* __restrict__ st, c
 #pragma unroll
             for (int j = 0; j < PN; ++j) full[j] = I.c ? full[j] + r24(mine[j]) : r24(mine[j]) + full[j];
         } else {
-            const float* q = I.p1 + t * N + tid;
 #pragma unroll
-            for (int j = 0; j < PN; ++j) full[j] = p[BN * j] + q[BN * j];
+            for (int j = 0; j < PN; ++j) {
+                float v = p[BN * j];
+#pragma unroll
+                for (int c = 1; c < NC; ++c) v += I.p[c][t * N + tid + BN * j];
+                full[j] = v;
+            }
         }
     }
     float* s = st + t * HC * N + tid;
@@ -61,7 +65,7 @@ __global__ void __launch_bounds__(BN) k_step41(HcIn I, float* __restrict__ st, c
         float v[HC];
 #pragma unroll
         for (int h = 0; h < HC; ++h) v[h] = s[h * N + BN * j];
-        if (I.p0) {
+        if (I.p[0]) {
             const float a = v[0], b = v[1], c = v[2], d = v[3];
 #pragma unroll
             for (int h = 0; h < HC; ++h) {
@@ -72,7 +76,7 @@ __global__ void __launch_bounds__(BN) k_step41(HcIn I, float* __restrict__ st, c
         y[j] = fmaf(w[23], v[3], fmaf(w[22], v[2], fmaf(w[21], v[1], w[20] * v[0])));
         sq = fmaf(y[j], y[j], sq);
     }
-    if (I.p0) {
+    if (I.p[0]) {
         ss = bsum<BW>(ss, red);
         if (tid == 0) rs[t] = rsqrtf(ss / (HC * N) + eps);
     }
@@ -605,7 +609,8 @@ __global__ void __launch_bounds__(512) k_iq41_gu(const Jobs jobs, int n, ExpMat 
 template <int TY>
 __global__ void __launch_bounds__(256) k_iq41_dn(const Jobs jobs, int n, ExpMat D, ExpTab X, const __half* __restrict__ h, const float* __restrict__ wsel, float* __restrict__ y) {
     constexpr bool one = TY == TY_IQ1S || TY == TY_IQ1M;
-    static_assert(FEC == 36 * 32, "36 units a row");
+    constexpr int NU = FEC / 32;
+    static_assert(FEC % 32 == 0 && (NU <= 32 || NU == 36), "FEC units a row");
     __shared__ uint4 cb[Win41<TY>::CB];
     const uint4* src = win41<TY>(X);
     for (int i = threadIdx.x; i < Win41<TY>::CB; i += 256) cb[i] = __ldg(src + i);
@@ -619,19 +624,33 @@ __global__ void __launch_bounds__(256) k_iq41_dn(const Jobs jobs, int n, ExpMat 
         if (w / (N / 8) != job) {
             job = w / (N / 8), J = jobs.j[job], wt = wsel[J.pick] * (1.f / HSC);
             const uint4* p = (const uint4*) (h + (size_t) J.pick * FEC);
-            x41(p + 4 * lane, x, sx, one), x41(p + 4 * (32 + (lane & 3)), z, sz, one);
+            if constexpr (NU == 36) x41(p + 4 * lane, x, sx, one), x41(p + 4 * (32 + (lane & 3)), z, sz, one);
+            else if (lane < NU) x41(p + 4 * lane, x, sx, one);
         }
         const int r = w % (N / 8) * 8;
-        U41<TY> q[9];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) q[i].load(J.half, D, r + i, lane, true);
-        q[8].load(J.half, D, r + (lane >> 2), 32 + (lane & 3), true);
         float s[8];
+        if constexpr (NU == 36) {
+            U41<TY> q[9];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s[i] = dot41<TY>(cb, q[i], x, sx);
-        const float e = dot41<TY>(cb, q[8], z, sz);
+            for (int i = 0; i < 8; ++i) q[i].load(J.half, D, r + i, lane, true);
+            q[8].load(J.half, D, r + (lane >> 2), 32 + (lane & 3), true);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s[i] += i == lane >> 2 ? e : 0.f;
+            for (int i = 0; i < 8; ++i) s[i] = dot41<TY>(cb, q[i], x, sx);
+            const float e = dot41<TY>(cb, q[8], z, sz);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s[i] += i == lane >> 2 ? e : 0.f;
+        } else {
+            if (lane < NU) {
+                U41<TY> q[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) q[i].load(J.half, D, r + i, lane, true);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s[i] = dot41<TY>(cb, q[i], x, sx);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) s[i] = 0.f;
+            }
+        }
         const float v = wsum8(s);
         if ((lane & 3) == 0) y[(size_t) J.pick * N + r + (lane >> 2)] = v * wt;
     }
