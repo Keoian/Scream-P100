@@ -16,7 +16,7 @@ steps() {
   set -e
   $CXX -O3 -std=c++17 -I"$D/src" -c "$D/src/gguf_min.cpp" -o "$W/gguf.o"
   $CXX -O3 -std=c++17 -I"$D/src" -c "$D/src/q4e_serve.cpp" -o "$W/serve.o"
-  $CXX -O3 -std=c++17 -I"$D/../engine/src" -I"${CUDA_HOME:-/usr/local/cuda}/include" -c "$D/../engine/src/elastic.cpp" -o "$W/elastic.o"   # MG_VRAM_ELASTIC
+  nvcc -ccbin $CXX -O3 -std=c++17 -I"$D/../engine/src" -c "$D/../engine/src/elastic.cpp" -o "$W/elastic.o"   # MG_VRAM_ELASTIC (nvcc: its own CUDA's headers)
   if [ "${MG_SASSFIX:-1}" = 0 ]; then
     nvcc $F -c -o "$W/mg.o" "$D/src/mg.cu"
   else

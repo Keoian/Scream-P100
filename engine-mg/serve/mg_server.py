@@ -486,19 +486,6 @@ class Vis:
             if sha in self.cache:
                 self.cache[sha] = self.cache.pop(sha)
                 return sha, self.cache[sha]
-            if A.vis_gpu_borrow >= 0:
-                pic = os.path.join(self.dir, sha + ".img")
-                rows = os.path.join(self.dir, sha + ".sve")
-                with open(pic, "wb") as f:
-                    f.write(_as_stb_friendly(data))
-                try:
-                    ans = self._borrowed([(rows, pic)])[0]
-                    os.unlink(pic)
-                    if not ans or ans[0] != "ok":
-                        raise RuntimeError("mg_vis-gpu: " + " ".join(ans[1:12]))
-                    return sha, self._keep(sha, rows, ans)
-                except Exception as ex:
-                    print(f"mg_server: picture on card {A.vis_gpu_borrow} failed ({ex}); the CPU encoder takes it", file=sys.stderr, flush=True)
             if self.p is None or self.p.poll() is not None:
                 cmd = [self.exe, "--model", A.model, "--mmproj", self.mmproj, "--threads", str(A.vis_threads),
                        "--max-tokens", str(A.vis_max_tokens)]
