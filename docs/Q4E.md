@@ -513,7 +513,7 @@ the P100's kernels and bits.
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
 | `Q4E_PARK_MIB` | 4000 | host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
-| `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path |
+| `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path. For a machine short of RAM. On our cards (29 Dec 2026) parking a 27k-token conversation (435 MB a card) takes 1.4 s where the pool's memory is used for the first time and 0.14-0.17 s after that; page-locked 0.12 s |
 | `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping |
 | `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
@@ -763,9 +763,11 @@ Through Strata's server it is `"strata_prefix": {"messages": 1}` (the first mess
 
 - **What the engine does:** the read that passes the prefix's end stops a chunk there and takes a checkpoint, and the prefix is parked
   as an entry of its own. Every later question on it reads only its own tokens, whatever used the slot in between.
+  On our cards (29 Dec 2026, 125 W) a question on a 27,144-token document takes 13.7 s the first time and 0.7 s after that, with another
+  conversation of the same size read in between each time.
 - **One prefix is kept.** Its entry is not thrown out and not swapped; a `pin=` with another prefix moves the keep there. The
   conversations that start from it go out by age like any other.
-- **The pool has to hold it:** ~15 KB a token a card. In a pool with room for little more than the prefix, the other conversations are
+- **The pool has to hold it:** ~16 KB a token a card. In a pool with room for little more than the prefix, the other conversations are
   not parked (the log says so) and are read again.
 - **Requests without it** are parked and read as before.
 
