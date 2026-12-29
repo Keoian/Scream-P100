@@ -39,6 +39,13 @@
 #include "mg_wattn.cuh"
 #include "q4e_serve.hpp"
 #include "mg_power.hpp"
+#include <ctime>
+#include <cerrno>
+#include <dirent.h>   // the disk tier of parked conversations (mg_park.cuh, MG_PARK_DIR)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utime.h>
 
 namespace mg {
 
@@ -1001,20 +1008,42 @@ struct MgServe : q4e::ServeEngine {
         if (pk.budget == 0 || !g_il) return;
         const int here = snaps.empty() ? 0 : snaps.back().pos;   // what can go to RAM (a read that was cancelled leaves toks short of its prompt)
         const int same = common(toks, ids, n - 1);
-        int b = -1, bs = same + 255;
+        int b = -1, bs = same + 255, d = -1;   // b: a conversation in RAM, d: one on disk (MG_PARK_DIR), only when it shares more
         for (int i = 0; i < (int) pk.parked.size(); ++i) {
             const int s = common(pk.parked[(size_t) i].toks, ids, n - 1);
             if (s > bs) b = i, bs = s;
         }
+        for (int i = 0; i < (int) pk.disk.size(); ++i) {
+            const int s = common(pk.disk[(size_t) i].toks, ids, n - 1);
+            if (s > bs) d = i, b = -1, bs = s;
+        }
         if (here >= 1024 && same < here / 2) {
             if (b >= 0) pk.parked[(size_t) b].used = ++pk.clock_;
-            const std::vector<int> want = b >= 0 ? pk.parked[(size_t) b].toks : std::vector<int>();
+            if (d >= 0) pk.disk[(size_t) d].used = Parker::wall();   // (not the one the disk's limit lets go of)
+            const std::vector<int> want = b >= 0 ? pk.parked[(size_t) b].toks : d >= 0 ? pk.disk[(size_t) d].toks : std::vector<int>();
             pk.park(toks, here, snaps);
             if (b >= 0) {   // (parking may have dropped or moved it)
                 b = -1;
                 for (int i = 0; i < (int) pk.parked.size(); ++i)
                     if (pk.parked[(size_t) i].toks == want) b = i;
             }
+            if (d >= 0) {
+                d = -1;
+                for (int i = 0; i < (int) pk.disk.size(); ++i)
+                    if (pk.disk[(size_t) i].toks == want) d = i;
+            }
+        }
+        if (d >= 0) {
+            const double t0 = now_s();
+            for (auto& s : snaps) pk.drop(s);
+            snaps.clear(), nprompt = 0;
+            if (pk.from_disk((size_t) d, toks, snaps, hi)) {
+                std::fprintf(stderr, "mg serve: a conversation of %d tokens back from disk in %.1f s (%d shared)\n", (int) toks.size(), now_s() - t0, bs);
+            } else {   // the file did not check out: from an empty conversation, read again
+                toks.clear(), hi = 0;
+                if (dr) dr->rewound(0);
+            }
+            return;
         }
         if (b < 0) return;
         const double t0 = now_s();
@@ -1376,6 +1405,7 @@ static int serve_main(int argc, char** argv) {
     Engine* E = new Engine(*M);
     Drafter* dr = !a.mtp.empty() && a.mtp != "none" ? new Drafter(*M, *E, a.mtp) : nullptr;   // --mtp DFLASH.gguf --spec 7
     MgServe S(*M, *E, dr);
+    S.pk.disk_init(a.model, dr ? a.mtp : std::string());   // MG_PARK_DIR: the conversations a past engine parked on disk
     return q4e::serve(S, a);
 }
 

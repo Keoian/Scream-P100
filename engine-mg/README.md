@@ -188,6 +188,17 @@ The drafter's kernels, and the host side of a round.
   ring's spare rows (1,024), the whole conversation had to be read again. Now it goes back to the snapshot in ~10 ms.
 - **Parked conversations:** a whole conversation moves to page-locked RAM while another one uses the cards (`MG_PARK_MIB`, 8 GiB,
   13 KB a token). Coming back to a 4k-token chat takes 0.03 s instead of 11.
+- **On disk (`MG_PARK_DIR`, 28 Dec 2026):** a conversation RAM cannot hold (over `MG_PARK_MIB`, or RAM's longest unused when it fills)
+  goes to a file instead of being dropped, and comes back when a prompt shares more with it than with anything else. The files outlive
+  the engine: a restarted engine finds the ones of its model, drafter and layout (a fingerprint in each). A file holds what RAM would,
+  with a 64-bit check of every byte; one that does not check out is deleted and the conversation read again. `MG_PARK_DISK_GIB` (64)
+  caps the files (the longest unused go first), `MG_PARK_DISK_MIN` (8,192) skips short conversations.
+  - Two P100s, the folder on a SATA SSD pool behind Unraid's FUSE share (513 MB/s cold reads, ~200 MB/s flushed writes): a 27,897-token
+    conversation (0.52 GiB) parked in 0.5 s and came back in 0.3 s; after an engine restart, 0.6 s. A 1M-token conversation is 13.5 GiB:
+    ~30 s to write (the first ~7 GiB at page-cache speed), ~26 s to read cold, against ~1.8 h of reading it again.
+  - The same replies: reference (RAM parking) against disk parking (`MG_PARK_MIB=512`), a ~28k-token conversation with an unrelated
+    request before each of its next three turns, a restart before the third and one flipped byte before the fourth: 4 of 4 replies the
+    same bytes, the flipped file deleted and read again.
 - **What the rings still hold** is counted from the last row written, not from the conversation's length. The 20 Dec build used the
   length: a chat that went back twice within 1,024 tokens (say, a new answer, stopped, and then an earlier message edited) could go on
   from window rows that had been overwritten. `tools/test_back.py` compares seven such replies with a whole new read.
@@ -300,6 +311,9 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_SHORT` | 16 | a read of up to this many tokens goes through windows |
 | `MG_SNAPS` | 3 | snapshots a conversation keeps (0: none) |
 | `MG_PARK_MIB` | 8192 | page-locked RAM for parked conversations, by default at most a quarter of the free RAM (0: none) |
+| `MG_PARK_DIR` | off | a folder: conversations RAM cannot hold are parked on disk there and outlive restarts (`mg_park.cuh`) |
+| `MG_PARK_DISK_GIB` | 64 | the most the disk tier's files take; the longest unused go first |
+| `MG_PARK_DISK_MIN` | 8192 | shorter conversations are not written to disk |
 | `MG_CHUNK` / `--chunk` | 1024 | tokens read in one chunk |
 | `MG_AHG` | 4 | writing's attention: the card's 16 query heads in 4 groups of blocks (2, 1: fewer). Each query's operations stay the same, so the same bits; +3.4 % short, +2.6 % at 3.6k |
 | `MG_POOL`, `MG_EMB_RAM` | 1, 1 | card 1 on one thread for the whole run instead of a new thread a token (+0.6 %); the token table copied out of the model file's mapping at load (no page faults between tokens) |
