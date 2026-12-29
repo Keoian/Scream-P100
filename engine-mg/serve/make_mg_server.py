@@ -1,5 +1,5 @@
 # make_mg_server.py: builds serve/mg_server.py from engine-m5n's serve/m5n_server.py (20 Dec 2026), changing only what the model needs:
-# the docstring, the defaults, the template (Glimmer's: {% generation %} tags dropped, strftime_now), the reply's parser (Glimmer's
+# the docstring, the defaults, the template (Glimmer's: {% generation %} tags dropped), the reply's parser (Glimmer's
 # messages), tool arguments as mappings, the names. Run: python3 make_mg_server.py m5n_server.py mg_server.py
 # It takes m5n_server.py as of commit 20cfdb11 (git show 20cfdb11:engine-m5n/serve/m5n_server.py) and gives this mg_server.py byte for
 # byte. m5n_server.py has changed since (24 Dec 2026): change mg_server.py directly from here on
@@ -82,8 +82,6 @@ TOP_K_DEFAULT = int(os.environ.get("MG_TOP_K", "64"))
 sub('TEMPLATE = bytes(tf.parts[tf.data[0]]).decode("utf-8")',
     'TEMPLATE = bytes(tf.parts[tf.data[0]]).decode("utf-8")\n'
     'TEMPLATE = re.sub(r"\\{%-?\\s*(end)?generation\\s*-?%\\}", "", TEMPLATE)   # transformers\' assistant-mask tags: no output')
-sub('_env.globals["raise_exception"] = _raise',
-    '_env.globals["raise_exception"] = _raise\n_env.globals["strftime_now"] = lambda f: time.strftime(f)')
 sub('return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")',
     'return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")')
 # tool calls' arguments as mappings (the template refuses strings)

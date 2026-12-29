@@ -127,7 +127,6 @@ def _raise(msg):
 _env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
 _env.filters["tojson"] = _tojson
 _env.globals["raise_exception"] = _raise
-_env.globals["strftime_now"] = lambda f: time.strftime(f)
 TMPL = _env.from_string(TEMPLATE)
 
 
