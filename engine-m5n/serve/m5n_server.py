@@ -239,7 +239,8 @@ TOK = Tok()
 
 
 # ------------------------------------------------------------------ pictures (--mmproj; 20 Dec): m5n_vis kept up, the engine's GENI
-IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows)
+IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows), or of
+                                  # another control token when the text has a literal [IMG] (prompt_ids)
 IMG_RE = re.compile("(\\d+)")   # a picture's place in the rendered prompt (private-use characters around its index)
 
 
@@ -419,7 +420,8 @@ VIS = None
 
 def prompt_ids(text, pics):
     """The rendered prompt's token ids (how many, b"ID,ID,..."); with pictures also their bytes in prompt order and their keys (img_keys: a hash
-    of each picture's bytes, so a later turn's prefix matches without its rows), and a per-request image pad."""
+    of each picture's bytes, so a later turn's prefix matches without its rows)
+    and the token its cells are made of."""
     if not pics:
         return TOK.csv(text, True), None, None, None
     if VIS is None:
@@ -436,24 +438,26 @@ def prompt_ids(text, pics):
         else:
             pic = VIS.prepare(pics[int(piece)])
             spans.append((len(ids), pic.n, pic.post))
-            cells = [IMG_PAD] * pic.n + pic.post
-            n += len(cells)
-            ids.append(",".join(map(str, cells)).encode())
+            n += pic.n + len(pic.post)
+            ids.append(None)   # its cells, once the whole text is known (below)
             datas.append(pics[int(piece)])
             keys.append(pic.sha[:16])
-    # A literal default-pad token in ordinary text must not become an image.
-    # Choose an unused valid id and replace only the recorded picture runs.
-    used = bytearray(len(TOKS))
-    for s in ids:
-        for t in (s.split(b",") if s else []):
-            v = int(t)
-            if 0 <= v < len(used):
-                used[v] = 1
-    pad = next((i for i in range(len(TOKS)) if i != IMG_PAD and not used[i]), None)
-    if pad is None:
-        raise RuntimeError("no unused token id for GENI image pads")
+    # The cells are a run of IMG_PAD ([IMG]). When the text has that token too (a literal "[IMG]" in a message, a file or a tool's
+    # result) the engine would take it for a picture: then the cells get a control token that this prompt does not have, and GENI says
+    # which (img_pad=N). It never reaches the model: the engine gives every cell its picture's row. Otherwise nothing is sent, so
+    # ordinary pictures work with an engine built before img_pad too.
+    pad, cell = IMG_PAD, b"%d" % IMG_PAD
+    text_ids = [s for s in ids if s is not None] + [b",".join(b"%d" % t for t in post) for _, _, post in spans]
+    if any(b"," + cell + b"," in b"," + s + b"," for s in text_ids):
+        seen = set()
+        for s in text_ids:
+            seen.update(s.split(b","))
+        pad = next((i for i in sorted(CONTROL) if b"%d" % i not in seen), None)
+        if pad is None:
+            raise RuntimeError("no unused control token for the pictures' cells")
+        cell = b"%d" % pad
     for at, count, post in spans:
-        ids[at] = ",".join(map(str, [pad] * count + post)).encode()
+        ids[at] = b",".join([cell] * count + [b"%d" % t for t in post])
     return (n, b",".join(ids)), datas, keys, pad
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
@@ -504,7 +508,7 @@ ENGINE = None
 
 def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
     kv = [f"img_keys={','.join(keys)}"] if emb else []
-    if emb and img_pad is not None:
+    if emb and img_pad not in (None, IMG_PAD):
         kv.append(f"img_pad={img_pad}")
 
     def num(key, name, conv=float):
