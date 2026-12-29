@@ -4038,14 +4038,14 @@ struct Engine {
         for (size_t l = 0; l < kc.L.size(); ++l) {
             kv(S.Kc[l], S.Vc[l], slot_tier(kc, (int) l, s));
             if (S.Kraw[l]) f(hhost(S.Kraw[l]), (size_t) npos * IDX_D * 2, false, true);
-            if (S.Kpool[l]) f((void*) S.Kpool[l], (size_t) (npos / 4) * IDX_D * 2, false, S.pool_host);
+            if (S.Kpool[l]) f(S.pool_host ? hhost(S.Kpool[l]) : (void*) S.Kpool[l], (size_t) (npos / 4) * IDX_D * 2, false, S.pool_host);
             if (S.S[l]) f((void*) S.S[l], (size_t) 16 * HS * HS * 4, true, false);
             if (S.conv[l]) f((void*) S.conv[l], (size_t) 3 * 4096 * 4, true, false);
             if (S.ple[l]) f((void*) S.ple[l], (size_t) 9 * D * 4, true, false);
         }
         kv(S.mKc, S.mVc, slot_tier(kc, NL, s));
         if (S.mKraw) f(hhost(S.mKraw), (size_t) npos * IDX_D * 2, false, true);
-        if (S.mKpool) f((void*) S.mKpool, (size_t) (npos / 4) * IDX_D * 2, false, S.pool_host);
+        if (S.mKpool) f(S.pool_host ? hhost(S.mKpool) : (void*) S.mKpool, (size_t) (npos / 4) * IDX_D * 2, false, S.pool_host);
     }
     // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest unpinned and
     // unkept go to make room — one that is pinned or kept stays, and with only those left the new one is not parked, said on
