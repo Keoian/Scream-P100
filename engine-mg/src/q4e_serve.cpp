@@ -1152,6 +1152,14 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         if (line.empty()) continue;
         const std::string cmd = line.substr(0, line.find(' '));
         if (cmd == "QUIT") return 0;
+        if (cmd == "PARK") {
+            try {
+                o.say(e.park_all());
+            } catch (const std::exception& ex) {
+                o.say(std::string("ERR ") + ex.what());
+            }
+            continue;
+        }
         if (cmd == "VRAM") {
             long mib = 0;
             int gpu = 0;

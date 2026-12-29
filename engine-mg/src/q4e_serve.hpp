@@ -93,6 +93,8 @@ public:
     // VRAM mib [gpu=N] (engine-mg with MG_VRAM_ELASTIC): lend VRAM to another program on card N between requests; mib <= 0 takes it back
     virtual std::string vram(long, int) { throw std::runtime_error("VRAM: q4e has no elastic expert cache"); }
     virtual bool vram_lent() const { return false; }
+    // PARK: every conversation to disk before the engine stops (engine-mg with MG_PARK_DIR); the answer is one line
+    virtual std::string park_all() { throw std::runtime_error("PARK: this engine cannot park conversations on disk"); }
     // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
     // have had their say; 0: none). The INFO line prints it, so what the banner says is what the engine holds
     virtual long conversation_cache_mib() const { return 0; }

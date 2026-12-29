@@ -1277,10 +1277,45 @@ class H(BaseHTTPRequestHandler):
                     pass
 
 
+STOPPING = False
+
+
+def _park_before_stop():
+    # MG_PARK_DIR (28 Dec): the engine's conversations to disk before it stops (PARK, then QUIT), so the next server goes on from them.
+    # -> True when the engine was told to quit
+    if not os.environ.get("MG_PARK_DIR") or not ENGINE or not STATE["ready"]:
+        return False
+    if not LOCK.acquire(timeout=60):
+        print("mg_server: stopping: a request still runs after 60 s; the conversations are not parked", file=sys.stderr, flush=True)
+        return False
+    t0 = time.monotonic()
+    ENGINE.send("PARK")
+    while time.monotonic() < t0 + 900:
+        ans = ENGINE.line(1.0)
+        if ans and (ans.startswith("PARK ") or ans.startswith("ERR ")):
+            print(f"mg_server: stopping: {ans}", file=sys.stderr, flush=True)
+            break
+    ENGINE.send("QUIT")
+    return True
+
+
 def _stop(*_):
+    global STOPPING
+    if STOPPING:
+        return
+    STOPPING = True
     try:
+        quit_sent = False
+        try:
+            quit_sent = _park_before_stop()
+        except Exception as ex:
+            print(f"mg_server: stopping: parking failed ({ex})", file=sys.stderr, flush=True)
         if ENGINE:
-            ENGINE.p.terminate()
+            ENGINE.p.terminate()   # (an engine with MG_PARK_DIR ignores it: QUIT, or a kill below)
+            try:
+                ENGINE.p.wait(timeout=30 if quit_sent else 3)
+            except Exception:
+                ENGINE.p.kill()
         if VIS is not None and VIS.p:
             VIS.p.terminate()
         if TOK.p:

@@ -43,6 +43,7 @@
 
 #include <memory>
 #include <ctime>
+#include <csignal>
 #include <cerrno>
 #include <dirent.h>   // the disk tier of parked conversations (mg_park.cuh, MG_PARK_DIR)
 #include <fcntl.h>
@@ -1161,6 +1162,22 @@ struct MgServe : q4e::ServeEngine {
     std::string vram(long mib, int gpu) override {
         return vram_lend(M, mib, gpu, std::max({(int) toks.size(), hi, pk.sh.on ? pk.sh.n : 0}) + 4096);   // (and a kept conversation's rows)
     }
+    // PARK (28 Dec, MG_PARK_DIR): every conversation to disk before the engine stops (the server sends it on SIGTERM, then QUIT): the one on
+    // the cards, the one kept there, the ones in RAM. The next engine finds them.
+    std::string park_all() override {
+        if (pk.dir.empty()) return "PARK ok nothing (no MG_PARK_DIR)";
+        const double t0 = now_s();
+        int kept = 0, ram = 0, cards = 0;
+        if (pk.sh.on) kept = pk.sh.n, pk.shadow_out("the engine is stopping");
+        const int here = snaps.empty() ? 0 : snaps.back().pos;
+        if (here >= pk.disk_min && pk.to_disk(toks, here, snaps, nullptr)) cards = here;
+        for (auto& v : pk.parked)
+            if (v.nprompt >= pk.disk_min && pk.to_disk(v.toks, v.nprompt, v.snaps, &v)) ++ram;
+        char m[160];
+        std::snprintf(m, sizeof m, "PARK ok cards=%d kept=%d ram=%d in %.1f s", cards, kept, ram, now_s() - t0);
+        std::fprintf(stderr, "mg serve: %s\n", m);
+        return m;
+    }
     bool vram_lent() const override { return g_lent; }
     int nprompt = 0;
     // MG_LOG_TOKS=FILE (21 Dec, for the drafter's offline judge): every conversation as int32 n_prompt, n, ids
@@ -1504,6 +1521,7 @@ static int serve_main(int argc, char** argv) {
     Drafter* dr = !a.mtp.empty() && a.mtp != "none" ? new Drafter(*M, *E, a.mtp) : nullptr;   // --mtp DFLASH.gguf --spec 7
     MgServe S(*M, *E, dr);
     S.pk.disk_init(a.model, dr ? a.mtp : std::string());   // MG_PARK_DIR: the conversations a past engine parked on disk
+    if (!S.pk.dir.empty()) std::signal(SIGTERM, SIG_IGN);   // (the server parks them with PARK and ends the engine with QUIT; a closed stdin ends it too)
     return q4e::serve(S, a);
 }
 

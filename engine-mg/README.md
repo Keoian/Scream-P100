@@ -209,6 +209,11 @@ The drafter's kernels, and the host side of a round.
     5k tokens, unrelated ones, a picture through VRAM lending): back in 41-51 ms (4,096-8,192 rows from RAM), against 0.8 s from disk;
     for 1M tokens, ~30 s + ~26 s through disk. The replies the same bytes as with RAM parking, 10 of 10; with `MG_SHADOW_MIB=16` it
     went to disk mid-request and came back from there with the same reply.
+- **When the server stops (`PARK`, 28 Dec 2026):** with `MG_PARK_DIR`, SIGTERM no longer loses what the engine holds. The server waits
+  up to 60 s for the engine to be between requests, sends `PARK` (the conversation on the cards, the one kept there and the ones in
+  RAM go to disk) and then `QUIT`; the engine ignores SIGTERM meanwhile (a closed stdin still ends it). The next engine finds them.
+  A ~28k-token conversation: parked in 0.8-0.9 s, kept or on the cards, and its next turn after the restart came back from disk in
+  0.8 s with the same reply as without the restart.
 - **What the rings still hold** is counted from the last row written, not from the conversation's length. The 20 Dec build used the
   length: a chat that went back twice within 1,024 tokens (say, a new answer, stopped, and then an earlier message edited) could go on
   from window rows that had been overwritten. `tools/test_back.py` compares seven such replies with a whole new read.
