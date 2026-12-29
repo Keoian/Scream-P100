@@ -18,8 +18,9 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
   by the tool's schema). <|eot|> or <|end_of_text|> ends the turn.
 - Effort: reasoning_effort or chat_template_kwargs.reasoning_effort; none / minimal / low -> low, medium -> medium, high -> high,
   xhigh / max -> xhigh; none given: MG_EFFORT (high; the template's own default is xhigh).
-- Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server; none given: no date line (the
-  server stamps no date of its own: a date that changes in the head made the first request after midnight read it all again, #112).
+- Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server, else the conversation's own: the day
+  of its first request, fixed (Dates; a date that changed in the head made the first request after midnight read it all again, #112),
+  and each new user message stamped with the time it arrived (MG_TIMESTAMPS), so the model knows the date without the prompt changing.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: the GGUF's (temperature 1.0, top_p 0.95,
   top_k 64; MG_TEMP, MG_TOP_P, MG_TOP_K).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
@@ -219,6 +220,101 @@ def date_of(body):
     return v if isinstance(v, str) and v.strip() else None
 
 
+class Dates:
+    """#112's fix that keeps the date (29 Dec 2026): what a conversation's prompt says about time is fixed the first time the server sees
+    it, so the prompt never changes at midnight and its K/V stays good, while the model still knows the date and the time.
+    - The date line at the top (current_date): the day of a conversation's first request. A conversation the server first sees with
+      history (it began elsewhere, or before this server kept dates) gets none: the prompt it already had, so its K/V stays good.
+      chat_template_kwargs.current_date or MG_CURRENT_DATE still wins.
+    - A time before each new user message (MG_TIMESTAMPS, on by default): the user message a request ends with gets the time it
+      arrived, which Glimmer's own template prints as "[Tue 2026-12-29 09:15 MST] " (its render_timestamp / timestamp fields), and
+      keeps it on every later request. A user message the server did not see arrive gets none. So the latest message tells the model
+      the time even when the conversation began days ago.
+    - Kept by each message's whole history (a hash), in MG_DATES_FILE (default MG_PARK_DIR/dates.json; none: in memory). Entries
+      unused for 90 days are dropped. Local time: set TZ (a POSIX rule works without tzdata, e.g. MST7MDT,M3.2.0,M11.1.0)."""
+    def __init__(self):
+        self.on = os.environ.get("MG_TIMESTAMPS", "1").lower() not in ("0", "false", "no", "off")
+        self.path = os.environ.get("MG_DATES_FILE") or (os.path.join(os.environ["MG_PARK_DIR"], "dates.json") if os.environ.get("MG_PARK_DIR") else "")
+        self.lock = threading.Lock()
+        self.d = {}   # history hash -> [what it renders ("" none), last used (epoch s)]
+        if self.path and os.path.exists(self.path):
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    self.d = json.load(f)
+                old = time.time() - 90 * 86400
+                self.d = {k: v for k, v in self.d.items() if isinstance(v, list) and len(v) == 2 and v[1] >= old}
+            except Exception as ex:
+                print(f"mg_server: {self.path} unreadable ({ex}): dates start empty", file=sys.stderr, flush=True)
+                self.d = {}
+
+    @staticmethod
+    def _canon(m):   # a message as the prompt sees it (a picture by the hash of its source)
+        def part(x):
+            if isinstance(x, dict) and x.get("type") in ("image_url", "image", "input_image"):
+                return {"img": hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()}
+            return x
+        c = m.get("content")
+        c = [part(x) for x in c] if isinstance(c, list) else c
+        return json.dumps([m.get("role"), c, m.get("tool_calls"), m.get("tool_call_id"), m.get("name")], sort_keys=True, ensure_ascii=False)
+
+    def apply(self, messages, record=True):
+        """-> (the messages with their user messages' times, the conversation's date: "" none, None not a conversation)"""
+        msgs = [m for m in (messages or []) if isinstance(m, dict)]
+        users = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+        if not users:
+            return msgs, None
+        now = time.time()
+        h = hashlib.sha256()
+        out, date, changed = list(msgs), None, False
+        with self.lock:
+            for i, m in enumerate(msgs):
+                h.update(self._canon(m).encode() + b"\0")
+                if m.get("role") != "user":
+                    continue
+                key = h.hexdigest()[:32]
+                new = i == len(msgs) - 1   # the message this request ends with: it arrives now
+                if i == users[0]:
+                    dk = "date:" + key
+                    if dk in self.d:
+                        date = self.d[dk][0]
+                    else:   # a new conversation: today; one first seen with history: no date line (the prompt it had)
+                        date = time.strftime("%Y-%m-%d") if len(users) == 1 and new else ""
+                    if record:
+                        self.d[dk] = [date, now]
+                        changed = True
+                if self.on:
+                    if key in self.d:
+                        st = self.d[key][0]
+                    else:
+                        st = time.strftime("%a %Y-%m-%d %H:%M %Z").strip() if new else ""
+                    if record:
+                        self.d[key] = [st, now]
+                        changed = True
+                    if st:
+                        out[i] = dict(m, render_timestamp=True, timestamp=st)
+            if changed and self.path:
+                tmp = self.path + ".tmp"
+                try:
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(self.d, f)
+                    os.replace(tmp, self.path)
+                except OSError as ex:
+                    print(f"mg_server: writing {self.path} failed ({ex})", file=sys.stderr, flush=True)
+        return out, date
+
+
+DATES = None
+
+
+def dated(body, record=True):
+    """A request's messages and date: the client's chat_template_kwargs.current_date, else MG_CURRENT_DATE, else the conversation's (Dates)"""
+    msgs, conv = DATES.apply(body.get("messages") or [], record) if DATES else (body.get("messages") or [], None)
+    d = date_of(body)
+    if d is None and CURRENT_DATE_DEFAULT:
+        d = CURRENT_DATE_DEFAULT
+    return msgs, (d if d is not None else conv)
+
+
 def render(messages, tools, effort, bos="", response_format=None, current_date=None):
     tl = []
     for t in tools or []:
@@ -231,6 +327,8 @@ def render(messages, tools, effort, bos="", response_format=None, current_date=N
     kw = {"response_format": response_format} if isinstance(response_format, dict) else {}
     if isinstance(current_date, str) and current_date.strip():
         kw["current_date"] = current_date.strip()
+    elif current_date == "":   # Dates: a conversation first seen with history keeps the prompt it had, without a date line
+        kw["current_date"] = ""
     return TMPL.render(messages=clean_messages(messages), tools=tl or None, reasoning_effort=effort, bos_token=bos,
                        add_generation_prompt=True, **kw)
 
@@ -1099,7 +1197,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/tokenize":
                 return self._send(200, {"tokens": TOK.ids(body.get("content") or "", bool(body.get("add_special")))})
             if path == "/apply-template":
-                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), date_of(body))})
+                return self._send(200, {"prompt": render(dated(body, False)[0], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), dated(body, False)[1])})
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         if path in ("/v1/chat/completions", "/chat/completions"):
@@ -1112,8 +1210,9 @@ class H(BaseHTTPRequestHandler):
             return self._send(503, {"error": {"message": "Loading model", "code": 503}})
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
-            msgs, pics = take_images(body.get("messages") or [])
-            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format"), date_of(body)), pics)
+            dmsgs, date = dated(body)
+            msgs, pics = take_images(dmsgs)
+            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format"), date), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -1327,6 +1426,9 @@ def _stop(*_):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
+    DATES = Dates()
+    print(f"mg_server: dates per conversation{' and times per message' if DATES.on else ''}" + (f", kept in {DATES.path} ({len(DATES.d)} entries)"
+          if DATES.path else " (in memory)"), file=sys.stderr, flush=True)
     ENGINE = Engine()
     if A.mmproj:
         VIS = Vis()   # the picture encoder, kept up beside the engine (its first encode starts it)

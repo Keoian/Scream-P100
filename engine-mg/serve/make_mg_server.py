@@ -38,8 +38,9 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
   by the tool's schema). <|eot|> or <|end_of_text|> ends the turn.
 - Effort: reasoning_effort or chat_template_kwargs.reasoning_effort; none / minimal / low -> low, medium -> medium, high -> high,
   xhigh / max -> xhigh; none given: MG_EFFORT (high; the template's own default is xhigh).
-- Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server; none given: no date line (the
-  server stamps no date of its own: a date that changes in the head made the first request after midnight read it all again, #112).
+- Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server, else the conversation's own: the day
+  of its first request, fixed (Dates; a date that changed in the head made the first request after midnight read it all again, #112),
+  and each new user message stamped with the time it arrived (MG_TIMESTAMPS), so the model knows the date without the prompt changing.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: the GGUF's (temperature 1.0, top_p 0.95,
   top_k 64; MG_TEMP, MG_TOP_P, MG_TOP_K).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
