@@ -194,11 +194,15 @@ either layer; only how many drafts stand changes.
     as one token a window, so a seeded reply is the same with drafts or without. Before, only greedy conversations drafted in
     the slots.
 - **Slots.** Slot 0 holds up to 786,432 positions (its K/V in two tiers: every position in host memory, a cache of blocks on
-  the cards). The extra slots hold their K/V on the cards, each its own size (`Q4E_SLOT_CTX`, a list since 10 Dec 2026: on
-  16 GB cards the four-chat config has one of 32,768 positions and two of 8,192). A prompt is read in slot 0 by the chunked
-  read; the conversation there moves to a free slot first: the smallest that holds it with 2,048 positions to spare
-  (`Q4E_SLOT_SPARE`), so the large one stays free for a long conversation. When slot 0's conversation is too long to move,
-  the new prompt is read in a free slot by the windows instead (slower, but the others keep writing).
+  the cards). The extra slots hold their K/V on the cards when each fits beside slot 0's least cache; when it does not, an
+  extra slot is host-tiered like slot 0 (`Q4E_SLOT_TIER=auto`, default): its K/V stays in mapped host memory with its own cache
+  of blocks on the cards, and if its card copy of the indexer's pooled keys is what does not fit, those move to mapped host
+  memory too (`host` forces host tiers, `card` keeps the old card-resident plan and drops slots that do not fit). The engine
+  logs each slot (`slot s: N positions, host/card K/V (cache M)`). The extra slots keep their own size (`Q4E_SLOT_CTX`, a
+  list since 10 Dec 2026: on 16 GB cards the four-chat config has one of 32,768 positions and two of 8,192). A prompt is read
+  in slot 0 by the chunked read; the conversation there moves to a free slot first: the smallest that holds it with 2,048
+  positions to spare (`Q4E_SLOT_SPARE`), so the large one stays free for a long conversation. When slot 0's conversation is
+  too long to move, the new prompt is read in a free slot by the windows instead (slower, but the others keep writing).
 - **A slot that fills** (since 10 Dec 2026; before, its reply ended there with `length`, an agent's step cut short): its
   conversation goes on in slot 0 when slot 0 is free; or, when slot 0's conversation fits the full slot with room to spare,
   the two change places (the full one is parked and brought back into slot 0, slot 0's moves over); else it is held, writing
@@ -249,6 +253,17 @@ either layer; only how many drafts stand changes.
 - **Long contexts:** every position's K/V in pinned host memory past what the cards hold, the cards keeping a cache of
   blocks (a clock evicts them), the chunked read streaming K/V in segments, checkpoints of the recurrent state every 65,536
   positions of a read.
+- **Host-tiered extra slots** (20 Dec 2026): `Q4E_SLOT_TIER=auto` gives an extra slot its own host K/V, block table and
+  card cache when the card-resident slot does not fit beside slot 0's least cache; slot 0 and the extra slots share the cards'
+  remaining cache room. The multi-window claim, fill and copy kernels (`k_kv_claim_mt`, `k_kv_fill_mt`, `k_kv_copy_mt`) work
+  on each layout entry's slot; an extra slot's MTP layer reads its own tier too, and the MTP pair one position past a slot's
+  context has its own K/V row, block table and rotary entry (fixing a write past those arrays when a window ends on a slot's
+  last position). Tests: 393,216 positions load both slots (`slot 0` cache 20,496, extra slot host K/V cache 4,108 at the
+  one-chat reserve; 3,000 generated tokens identical); with slot 0's cache forced to 5,200 and the extra slot at 6,676, both
+  caches overflow and 7,000 tokens match. The active `--batch 2 Q4E_SLOT_CTX=786432` loads slot 0 (cache 32,368) and the
+  extra slot (host K/V, its pooled keys in host memory, cache 15,980); 16,500 tokens each stay identical across the extra cache
+  boundary. A forced-host 8,192 slot fills and swaps with slot 0 through park and unpark (8,400 tokens identical); 32,768 and
+  8,192 card-resident slots remain unchanged.
 
 ## Build and run
 
@@ -267,7 +282,11 @@ bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # or one
   below): 786,432 positions, `--batch 4` with extra slots of 32,768, 8,192 and 8,192 positions (since 10 Dec 2026; 8,192
   each before), the MTP drafter (`--mtp nextn`, its layer is in the GGUF), prompt lookup up to 15 tokens.
 - For larger extra slots, give up some of slot 0's cache on the cards: `Q4E_SLOT_CTX` (one size, or a list from slot 1 on;
-  the engine says at load how many slots fit, and drops the last ones if they do not).
+  the engine says at load how many slots fit, and drops the last ones if they do not). With `Q4E_SLOT_TIER=auto` a slot that
+  does not fit beside slot 0's least cache is host-tiered instead: 393,216-position slots load both slots in host K/V
+  (caches of 20,496 and 4,108 positions), and the active profile's 786,432 (`--batch 2`) loads both slots in host K/V (caches
+  of 32,368 and 15,980; the extra slot's pooled indexer keys in host memory), 26 MB free on the cards when serving (raise
+  `Q4E_KV_KEEP_TIER_MIB` a little for more room with a smaller cache).
 
 ### One chat or four
 
@@ -510,8 +529,9 @@ the P100's kernels and bits.
 | `Q4E_READ_TURN_MS` | 500 | how long they take each time (0: the read runs alone, as before 12 Dec) |
 | `Q4E_READ_PARK` | 1 | 0: a prompt for an extra slot (slot 0's conversation too long to move) is always read by the windows, as before 10 Dec, never through slot 0's chunks |
 | `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
-| `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
-| `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
+| `Q4E_SLOT_TIER` | auto | extra slots' K/V: `auto` keeps a slot on the cards when it fits beside slot 0's least cache, else host-tiers it (and moves the slot's pooled keys to host memory if needed); `host`/`1`/`on` forces host tiers; `card`/`0`/`off` keeps the old card-resident plan and drops slots that do not fit |
+| `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (slot 0's cache and host-tiered extra slots' caches) |
+| `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller (a host-tiered extra slot keeps at least 4 × `KV_MISS` positions, or its context if smaller) |
 | `Q4E_PARK_MIB` | 4000 | host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
 | `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path. For a machine short of RAM. On our cards (29 Dec 2026) parking a 27k-token conversation (435 MB a card) takes 1.4 s where the pool's memory is used for the first time and 0.14-0.17 s after that; page-locked 0.12 s |
 | `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping |
