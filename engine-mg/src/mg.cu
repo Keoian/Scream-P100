@@ -1090,7 +1090,14 @@ struct MgServe : q4e::ServeEngine {
             const int s = common(pk.disk[(size_t) i].toks, ids, n - 1);
             if (s > bs) d = i, b = -1, bs = s;
         }
-        if (here >= 1024 && same < here / 2) {
+        bool kept = false;   // the conversation kept on the cards (pk.sh) shares the most
+        if (pk.sh.on) {
+            const int s = common(pk.sh.toks, ids, n - 1);
+            if (s > bs) kept = true, b = d = -1, bs = s;
+        }
+        if (here >= 1024 && same < here / 2 && !kept && !pk.fits_ram(here, snaps) && pk.shadow_begin(toks, here, snaps)) {
+            // too big for RAM: it stays on the cards; what this request writes over goes to RAM first (pk.cow)
+        } else if (here >= 1024 && same < here / 2) {
             if (b >= 0) pk.parked[(size_t) b].used = ++pk.clock_;
             if (d >= 0) pk.disk[(size_t) d].used = Parker::wall();   // (not the one the disk's limit lets go of)
             const std::vector<int> want = b >= 0 ? pk.parked[(size_t) b].toks : d >= 0 ? pk.disk[(size_t) d].toks : std::vector<int>();
@@ -1106,10 +1113,20 @@ struct MgServe : q4e::ServeEngine {
                     if (pk.disk[(size_t) i].toks == want) d = i;
             }
         }
+        if (kept) {
+            const double t0 = now_s();
+            for (auto& s : snaps) pk.drop(s);
+            snaps.clear(), nprompt = 0;
+            const int rows = pk.shadow_back(toks, snaps, hi);
+            std::fprintf(stderr, "mg serve: the conversation of %d tokens kept on the cards is back in %.0f ms (%d rows from RAM, %d shared)\n", (int) toks.size(),
+                         (now_s() - t0) * 1e3, rows, bs);
+            return;
+        }
         if (d >= 0) {
             const double t0 = now_s();
             for (auto& s : snaps) pk.drop(s);
             snaps.clear(), nprompt = 0;
+            pk.cow(0, (int) pk.disk[(size_t) d].toks.size());   // (a kept conversation's rows that this one writes over)
             if (pk.from_disk((size_t) d, toks, snaps, hi)) {
                 std::fprintf(stderr, "mg serve: a conversation of %d tokens back from disk in %.1f s (%d shared)\n", (int) toks.size(), now_s() - t0, bs);
             } else {   // the file did not check out: from an empty conversation, read again
@@ -1120,6 +1137,7 @@ struct MgServe : q4e::ServeEngine {
         }
         if (b < 0) return;
         const double t0 = now_s();
+        pk.cow(0, pk.parked[(size_t) b].nprompt);
         Conv v = std::move(pk.parked[(size_t) b]);
         pk.parked.erase(pk.parked.begin() + b);
         for (auto& s : snaps) pk.drop(s);
@@ -1140,7 +1158,9 @@ struct MgServe : q4e::ServeEngine {
     const std::vector<int>& tokens() const override { return toks; }
     std::string info() const override { return "model=muse-glimmer-1.5 engine_build=mg"; }
     // the K/V past the conversation (and 4096 positions of margin) can be lent to a picture encoder on a card (MG_VRAM_ELASTIC)
-    std::string vram(long mib, int gpu) override { return vram_lend(M, mib, gpu, (int) std::max(toks.size(), (size_t) hi) + 4096); }
+    std::string vram(long mib, int gpu) override {
+        return vram_lend(M, mib, gpu, std::max({(int) toks.size(), hi, pk.sh.on ? pk.sh.n : 0}) + 4096);   // (and a kept conversation's rows)
+    }
     bool vram_lent() const override { return g_lent; }
     int nprompt = 0;
     // MG_LOG_TOKS=FILE (21 Dec, for the drafter's offline judge): every conversation as int32 n_prompt, n, ids
@@ -1185,6 +1205,7 @@ struct MgServe : q4e::ServeEngine {
             if (pos + T > M.ctx) throw std::runtime_error("the prompt is longer than the context");
             const int end = pos + n - i;
             row0 = 0;
+            pk.cow(pos, pos + T);   // (a conversation kept on the cards: its rows here go to RAM first)
             hi = std::max(hi, pos + T);
             if (g_il && n - i <= short_read) {   // a short rest (a chat's next turn): windows, 40 ms for 8 tokens; the chunk path takes 100 and more
                 int nx[WMAX];
@@ -1212,6 +1233,7 @@ struct MgServe : q4e::ServeEngine {
         if (n < 1 || n > max_window()) throw std::runtime_error("mg: a window of " + std::to_string(n) + " tokens");
         if ((int) toks.size() + n > M.ctx) throw std::runtime_error("the context is full");
         row0 = 0;
+        pk.cow((int) toks.size(), (int) toks.size() + n);
         hi = std::max(hi, (int) toks.size() + n);
         if (g_il) {
             const double t0 = now_s();

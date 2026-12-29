@@ -199,6 +199,16 @@ The drafter's kernels, and the host side of a round.
   - The same replies: reference (RAM parking) against disk parking (`MG_PARK_MIB=512`), a ~28k-token conversation with an unrelated
     request before each of its next three turns, a restart before the third and one flipped byte before the fourth: 4 of 4 replies the
     same bytes, the flipped file deleted and read again.
+- **Kept on the cards (`MG_SHADOW_MIB`, 28 Dec 2026):** a conversation RAM cannot hold no longer leaves the cards for a short request
+  beside it (a client's title or follow-up request after every turn). Before anything writes rows of the global layers' K/V that it
+  holds (a prompt, a verify window, a conversation from RAM or disk) those rows go to page-locked RAM, `MG_SHADOW_STEP` (4,096) at a
+  time; when it comes back only they go back, and its rings come from its snapshot. Past `MG_SHADOW_MIB` (2,048) of saved rows it goes
+  to disk after all (`MG_PARK_DIR`: the cards' untouched rows and the saved ones) or is dropped. One at a time. Picture lending keeps
+  its rows.
+  - A ~28k-token conversation that RAM cannot hold (`MG_PARK_MIB=512`) with side requests between its turns (one sharing its first
+    5k tokens, unrelated ones, a picture through VRAM lending): back in 41-51 ms (4,096-8,192 rows from RAM), against 0.8 s from disk;
+    for 1M tokens, ~30 s + ~26 s through disk. The replies the same bytes as with RAM parking, 10 of 10; with `MG_SHADOW_MIB=16` it
+    went to disk mid-request and came back from there with the same reply.
 - **What the rings still hold** is counted from the last row written, not from the conversation's length. The 20 Dec build used the
   length: a chat that went back twice within 1,024 tokens (say, a new answer, stopped, and then an earlier message edited) could go on
   from window rows that had been overwritten. `tools/test_back.py` compares seven such replies with a whole new read.
@@ -354,6 +364,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_PARK_DIR` | off | a folder: conversations RAM cannot hold are parked on disk there and outlive restarts (`mg_park.cuh`) |
 | `MG_PARK_DISK_GIB` | 64 | the most the disk tier's files take; the longest unused go first |
 | `MG_PARK_DISK_MIN` | 8192 | shorter conversations are not written to disk |
+| `MG_SHADOW_MIB` | 2048 | the rows a conversation kept on the cards may have saved in RAM before it goes to disk; 0: off (parked as before) |
+| `MG_SHADOW_STEP` | 4096 | rows saved at a time |
 | `MG_CHUNK` / `--chunk` | 1024 | tokens read in one chunk |
 | `MG_AHG` | 4 | writing's attention: the card's 16 query heads in 4 groups of blocks (2, 1: fewer). Each query's operations stay the same, so the same bits; +3.4 % short, +2.6 % at 3.6k |
 | `MG_POOL`, `MG_EMB_RAM` | 1, 1 | card 1 on one thread for the whole run instead of a new thread a token (+0.6 %); the token table copied out of the model file's mapping at load (no page faults between tokens) |

@@ -404,9 +404,9 @@ struct Parker {
         std::fprintf(stderr, "mg serve: MG_PARK_DIR %s: %zu conversations of this engine (%.1f GiB), %d other files; at most %.0f GiB, from %d tokens\n",
                      dir.c_str(), disk.size(), disk_held() / 1073741824.0, other, disk_cap / 1073741824.0, disk_min);
     }
-    // a conversation to a file: its first n tokens, the global K/V from RAM (ram: a parked Conv's blocks) or from the cards (ram null);
-    // its snapshots are in RAM either way
-    bool to_disk(const std::vector<int>& toks, int n, std::vector<Snap>& snaps, Conv* ram) {
+    // a conversation to a file: its first n tokens, card c's global K/V from kv(f, c); its snapshots are in RAM
+    using KvWriter = std::function<bool(DiskFile&, int)>;   // card c's global K/V stream into the file, in global_kv's order
+    bool write_conv(const std::vector<int>& toks, int n, std::vector<Snap>& snaps, const KvWriter& kv) {
         if (dir.empty() || n < disk_min || snaps.empty() || n > (int) toks.size()) return false;
         for (auto& d : disk)   // the same conversation is on disk already (it came from there and has not grown)
             if (d.toks.size() == (size_t) n && std::equal(d.toks.begin(), d.toks.end(), toks.begin())) {
@@ -447,13 +447,7 @@ struct Parker {
             ok = ok && f.put(&r, sizeof r, false);
         }
         ok = ok && f.put(toks.data(), (size_t) n * 4);
-        if (ram)
-            for (int c = 0; c < NC; ++c) ok = ok && blocks_to_file(f, ram->kv[c], kv_bytes(n));
-        else if (ok) {
-            std::vector<char*> buf{pool.get(), pool.get()};
-            for (int c = 0; c < NC; ++c) ok = ok && dev_to_file(f, c, kv_regs(c, n), buf.data());
-            pool.put(buf);
-        }
+        for (int c = 0; c < NC; ++c) ok = ok && kv(f, c);
         for (auto& s : snaps)
             for (int c = 0; c < NC; ++c) ok = ok && blocks_to_file(f, s.h[c], snap_bytes(s.pos));
         DiskTail t{f.sum.done(), {}};
@@ -470,6 +464,171 @@ struct Parker {
         std::fprintf(stderr, "mg serve: a conversation of %d tokens parked on disk in %.1f s (%.2f GiB; %zu on disk, %.1f GiB)\n", n, now_s() - t0,
                      bytes / 1073741824.0, disk.size(), disk_held() / 1073741824.0);
         return true;
+    }
+    // ... from RAM (ram: a parked Conv's blocks) or from the cards (ram null)
+    bool to_disk(const std::vector<int>& toks, int n, std::vector<Snap>& snaps, Conv* ram) {
+        std::vector<char*> buf;   // two page-locked blocks for the cards' rows
+        const bool ok = write_conv(toks, n, snaps, [&](DiskFile& f, int c) {
+            if (ram) return blocks_to_file(f, ram->kv[c], kv_bytes(n));
+            if (buf.empty()) buf = {pool.get(), pool.get()};
+            return dev_to_file(f, c, kv_regs(c, n), buf.data());
+        });
+        if (!buf.empty()) pool.put(buf);
+        return ok;
+    }
+    // ---- a conversation RAM cannot hold stays on the cards while other requests run (28 Dec 2026, MG_SHADOW_MIB)
+    // Parking it meant disk (~30 s to write 1M tokens, ~26 s back) for every short request beside it. Now it stays where it is:
+    // before anything writes rows of the global layers' K/V that it holds (a prompt, a verify window, a conversation from RAM or disk),
+    // those rows go to page-locked RAM first (cow), MG_SHADOW_STEP (4096) rows at a time, so a short reply costs one copy. When it comes
+    // back only those rows go back, and its rings come from its snapshot as from RAM. If the other requests write more than
+    // MG_SHADOW_MIB (2048) of its rows, it goes to disk after all (MG_PARK_DIR: the cards' untouched rows and the saved ones) or is
+    // dropped. One at a time; MG_SHADOW_MIB=0: off (it is parked as before).
+    struct Shadow {
+        bool on = false;
+        std::vector<int> toks;      // its first n tokens
+        int n = 0, lo = 0, hi = 0;  // rows [lo, hi) of its global K/V are in segs (lo == hi: none)
+        std::vector<Snap> snaps;
+        struct Seg {                // a card's rows [a, b): each global layer's K rows, then its V rows
+            int a = 0, b = 0;
+            std::vector<char*> h[NC];
+        };
+        std::vector<Seg> segs;
+    };
+    Shadow sh;
+    size_t shadow_cap = (size_t) (env("MG_SHADOW_MIB") ? std::max(0, std::atoi(env("MG_SHADOW_MIB"))) : 2048) << 20;
+    int shadow_step = env("MG_SHADOW_STEP") ? std::max(1, std::atoi(env("MG_SHADOW_STEP"))) : 4096;
+    size_t need_of(int nprompt, const std::vector<Snap>& snaps) const {   // what park() takes in RAM
+        size_t need = (size_t) nprompt * 13 * HD * 4 * NC;
+        for (auto& s : snaps) need += (s.h[0].size() + s.h[1].size()) * HostPool::BLK;
+        return need;
+    }
+    bool fits_ram(int nprompt, const std::vector<Snap>& snaps) const { return budget > 0 && need_of(nprompt, snaps) <= budget; }
+    size_t shadow_bytes() const {
+        size_t n = 0;
+        for (auto& g : sh.segs) n += NC * kv_bytes(g.b - g.a);
+        return n;
+    }
+    Regs rows_regs(int c, int a, int b) {   // card c's rows [a, b) of every global layer, K then V
+        Regs r;
+        const size_t row = (size_t) HD * 2;
+        for (auto& L : M.cards[c].L)
+            if (!L.swa) r.push_back({(char*) L.K + a * row, (size_t) (b - a) * row}), r.push_back({(char*) L.V + a * row, (size_t) (b - a) * row});
+        return r;
+    }
+    void sync_cards() {
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaDeviceSynchronize());
+        }
+    }
+    void seg_copy(Shadow::Seg& g, bool save) {   // (blocks taken before: the pool is not for two threads)
+        g_pool.both([&](int c) {
+            CK(cudaSetDevice(c));
+            Card& K = M.cards[c];
+            Copier cp{pool, g.h[c], save, K.st};
+            for (auto& x : rows_regs(c, g.a, g.b)) cp(x.first, x.second);
+            CK(cudaStreamSynchronize(K.st));
+        });
+    }
+    bool shadow_begin(const std::vector<int>& toks, int n, std::vector<Snap>& snaps) {
+        if (shadow_cap == 0 || snaps.empty() || n < 1024) return false;
+        if (sh.on) shadow_out("another conversation that RAM cannot hold needs the cards");
+        sh.on = true, sh.toks.assign(toks.begin(), toks.begin() + n), sh.n = n, sh.lo = sh.hi = 0;
+        sh.snaps = std::move(snaps);
+        snaps.clear();
+        std::fprintf(stderr, "mg serve: a conversation of %d tokens stays on the cards (the rows another request writes go to RAM first)\n", n);
+        return true;
+    }
+    // something is about to write rows [a, b) of the global layers' K/V: the kept conversation's rows among them to RAM first
+    void cow(int a, int b) {
+        if (!sh.on) return;
+        a = std::max(a, 0), b = std::min(b, sh.n);
+        if (a >= b) return;
+        std::vector<std::pair<int, int>> want;   // (the saved rows stay one run [lo, hi): a gap between is saved too)
+        if (sh.lo == sh.hi) want.push_back({a, std::min(sh.n, std::max(b, a + shadow_step))});
+        else {
+            if (a < sh.lo) want.push_back({a, sh.lo});
+            if (b > sh.hi) want.push_back({sh.hi, std::min(sh.n, std::max(b, sh.hi + shadow_step))});
+        }
+        if (want.empty()) return;
+        size_t add = 0;
+        for (auto& w : want) add += NC * kv_bytes(w.second - w.first);
+        if (shadow_bytes() + add > shadow_cap) {
+            shadow_out("the other requests write more of its rows than MG_SHADOW_MIB");
+            return;
+        }
+        sync_cards();
+        for (auto& w : want) {
+            Shadow::Seg g;
+            g.a = w.first, g.b = w.second;
+            const size_t bytes = kv_bytes(g.b - g.a);
+            for (int c = 0; c < NC; ++c)
+                while (g.h[c].size() * HostPool::BLK < bytes) g.h[c].push_back(pool.get());
+            seg_copy(g, true);
+            sh.segs.push_back(std::move(g));
+            if (sh.lo == sh.hi) sh.lo = w.first, sh.hi = w.second;
+            else sh.lo = std::min(sh.lo, w.first), sh.hi = std::max(sh.hi, w.second);
+        }
+    }
+    void shadow_clear() {
+        for (auto& g : sh.segs)
+            for (int c = 0; c < NC; ++c) pool.put(g.h[c]);
+        for (auto& s : sh.snaps) drop(s);
+        sh = Shadow();
+    }
+    // the kept conversation back: its saved rows onto the cards, toks / snaps / hi become its
+    int shadow_back(std::vector<int>& toks, std::vector<Snap>& snaps, int& hi) {
+        sync_cards();
+        for (auto& g : sh.segs) seg_copy(g, false);
+        const int rows = sh.hi - sh.lo;
+        toks = std::move(sh.toks), snaps = std::move(sh.snaps);
+        sh.snaps.clear();
+        restore(snaps.back()), hi = snaps.back().hi;
+        shadow_clear();
+        return rows;
+    }
+    static bool slice_to_file(DiskFile& f, const std::vector<char*>& v, size_t off, size_t len) {   // bytes [off, off + len) of a block stream
+        while (len) {
+            const size_t b = off / HostPool::BLK, o = off % HostPool::BLK, m = std::min(len, HostPool::BLK - o);
+            if (b >= v.size() || !f.put(v[b] + o, m)) return false;
+            off += m, len -= m;
+        }
+        return true;
+    }
+    // the kept conversation to disk (its rows [lo, hi) from RAM, the rest still on the cards) or dropped; the cards are free of it
+    void shadow_out(const char* why) {
+        if (!sh.on) return;
+        const double t0 = now_s();
+        sync_cards();
+        std::vector<const Shadow::Seg*> ord;
+        for (auto& g : sh.segs) ord.push_back(&g);
+        std::sort(ord.begin(), ord.end(), [](const Shadow::Seg* x, const Shadow::Seg* y) { return x->a < y->a; });
+        std::vector<char*> buf;
+        const size_t row = (size_t) HD * 2;
+        const bool ok = write_conv(sh.toks, sh.n, sh.snaps, [&](DiskFile& f, int c) {
+            if (buf.empty()) buf = {pool.get(), pool.get()};
+            bool good = true;
+            int gl = 0;
+            for (auto& L : M.cards[c].L) {
+                if (L.swa) continue;
+                for (int v = 0; v < 2 && good; ++v) {
+                    char* base = (char*) (v ? L.V : L.K);
+                    if (sh.lo > 0) good = dev_to_file(f, c, {{base, (size_t) sh.lo * row}}, buf.data());
+                    for (const Shadow::Seg* g : ord) {
+                        const size_t rows = (size_t) (g->b - g->a);
+                        good = good && slice_to_file(f, g->h[c], (size_t) (2 * gl + v) * rows * row, rows * row);
+                    }
+                    if (good && sh.hi < sh.n) good = dev_to_file(f, c, {{base + (size_t) sh.hi * row, (size_t) (sh.n - sh.hi) * row}}, buf.data());
+                }
+                ++gl;
+                if (!good) break;
+            }
+            return good;
+        });
+        if (!buf.empty()) pool.put(buf);
+        std::fprintf(stderr, "mg serve: the conversation of %d tokens kept on the cards %s in %.1f s (%s)\n", sh.n, ok ? "went to disk" : "is dropped",
+                     now_s() - t0, why);
+        shadow_clear();
     }
     // file i's conversation onto the cards: toks, snaps and hi become its. false: the file did not check out and is gone; what the
     // cards hold is then undefined (the caller starts from an empty conversation)
