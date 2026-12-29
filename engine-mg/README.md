@@ -261,16 +261,6 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
 - **Sampling:** the GGUF's defaults (temperature 1.0, top_p 0.95, top_k 64) unless the request sets its own.
 - **Conversations:** a new prompt goes on from the longest prefix it shares with the last one, from a snapshot when the window layers'
   ring no longer holds that point, or from a parked conversation in RAM.
-- **Date and time (29 Dec 2026):** the template prints a "Current date:" line at the top, so a date that changes there makes the first
-  request after midnight read the whole conversation again (#112). The server fixes it per conversation: the day of its first request
-  (one it first sees with history gets no date line: the prompt it already had), and each new user message gets the time it arrived,
-  printed by Glimmer's own template as `[Tue 2026-12-29 09:15 MST]` (`render_timestamp` / `timestamp`), kept on every later request.
-  The latest message tells the model the time, the top of the prompt never changes. A client's `chat_template_kwargs.current_date`
-  or `MG_CURRENT_DATE` still wins. Kept in `MG_DATES_FILE` (default `MG_PARK_DIR/dates.json`); set `TZ` for local time (a POSIX rule
-  such as `MST7MDT,M3.2.0,M11.1.0` needs no tzdata).
-  - Two P100s, a server clock that crossed midnight: the turn after it reused 7,615 of 7,683 tokens; asked "what is today's date?"
-    the model answered the new day from the message time (the top line still said the day before), and after a restart "when did this
-    conversation begin?" the day before; a 10.5k-token conversation's prompt was byte-identical after a restart and came back from disk.
 - **Drafter:** `--drafter GGUF` (or `MG_DRAFTER`). The engine runs without it too.
 - **Tokenizer:** engine-m5n's `m5n_tok` (llama.cpp's tokenizer).
 - **Power:** the cards' limits stay as you set them. `MG_READ_POWER=185:1024` (opt-in) raises them to 185 W while a read of
@@ -363,6 +353,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | Switch | Default | What it does |
 |---|---|---|
 | `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 52 -> 88 tok/s, the same replies |
+| `MG_DATES` (server) | off | 1: one date per conversation and a time on each new user turn, fixed when first seen: midnight changes no prompt (#112) |
+| `MG_DATES_FILE` (server) | `~/.cache/mg_server/dates.json` | where `MG_DATES` keeps them (history hashes, no message text) |
 | `MG_D2_ROWS` | 0 | the drafter's block. 0: 4 or 8 rows as the text goes; 2-8: always this many (the last token and one draft less) |
 | `MG_D2_HOLD` | 48 | tokens of the first pause when drafts do not pay (0: drafts always). The replies are the same |
 | `MG_D2_QMIN` | 0 | 0: the planned number of drafts; above 0: drafts up to the first one with a confidence under it |
@@ -392,8 +384,6 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_VIS_PIN` (server), `--vis-pin` | off | the projector copied into locked RAM at start, for the encoder's every start |
 | `MG_API_KEY` (server), `--api-key` | none | the key every endpoint but `/health` and the monitor page asks for (`Authorization: Bearer KEY` or `x-api-key: KEY`; several separated by commas) |
 | `MG_API_KEY_FILE` (server), `--api-key-file` | none | the key from a file's first line that is not empty or a `#` comment (out of the command line and the environment) |
-| `MG_TIMESTAMPS` (server) | 1 | each new user message gets the time it arrived (Glimmer's `render_timestamp`); 0: off |
-| `MG_DATES_FILE` (server) | `MG_PARK_DIR/dates.json` | where the conversations' dates and the messages' times are kept (none: in memory) |
 
 Tried and left off:
 
