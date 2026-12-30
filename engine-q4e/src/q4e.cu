@@ -3248,8 +3248,28 @@ struct Engine {
         return none;
     }
     static bool joint_on(const Card& kc) {   // an exchange with a mixer behind it goes into the joint launch
-        return s_T >= 1 && s_T <= 8 && kc.x_fw && !noxchg() && !skip("combine") && !skip("hc") && on("joint") && nsm() >= JRG * HC;
+        return s_T >= 1 && s_T <= 8 && kc.x_fw && !noxchg() && !skip("combine") && !skip("hc") && on("joint") && joint_fits();
     }
+    // the joint launch's 56 blocks wait for each other: all must be on the card at once. One an SM (GP100), or two (Q4E_TITAN: k_w_joint's bound, 48 registers a thread; GP102, 30 SMs)
+#ifdef Q4E_TITAN
+    static constexpr int JLB = 2;   // up's rows behind the second meeting: with 48 registers di's and up's do not fit side by side (Titan Xp, 30 Dec: 3 rows 31.4 us, 34.4 with LB 3)
+    static bool joint_fits() {
+        static const bool v = [] {
+            bool ok = true;
+            auto fit = [&](auto tt) {
+                constexpr int T = decltype(tt)::value;
+                ok = ok && nsm() * occupancy(k_w_joint<T, 0, JLB>, JW * 32, JointT<T>::SM) >= JRG * HC;
+            };
+            fit(std::integral_constant<int, 1>{}), fit(std::integral_constant<int, 2>{}), fit(std::integral_constant<int, 3>{}), fit(std::integral_constant<int, 4>{});
+            fit(std::integral_constant<int, 5>{}), fit(std::integral_constant<int, 6>{}), fit(std::integral_constant<int, 7>{}), fit(std::integral_constant<int, 8>{});
+            return ok;
+        }();
+        return v;
+    }
+#else
+    static constexpr int JLB = 3;
+    static bool joint_fits() { return nsm() >= JRG * HC; }
+#endif
     // Q4E_ON=leap (28 Dec, q4e_leap.cuh; with joint): the step behind a mixer in the mixer's launch (leapin: the recurrence's and the attention's input matrix, leaprt: the router),
     // the recurrence with its output matrix (leapout, with gdns and its log; leapput: that matrix's rows straight into the other card's slot). leapflow: these launches without meetings
     // (q4e_flow.cuh; not part of "leap"). leapatt, with leapflow: the attention's parts added up and its output matrix in one launch
@@ -3373,8 +3393,10 @@ struct Engine {
             const size_t o = (size_t) s_jslot[kc.c] * TMAX * N;
             const JointCall j{kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed, kc.w_part, kc.x_fw + o, kc.r_fw + o, kc.c, kc.d_jb, sent,
                               flow() ? kc.f_lip : nullptr, kc.f_rsm, on("mix5") ? kc.f_mix5 : nullptr};
-            if (dn && leap("leapin") && leap_dense(s_T, j, *dn, kc.st)) return true;
-            if (rn && leap("leaprt") && leap_route(s_T, j, *rn, kc.st)) return true;
+            if (nsm() >= JRG * HC) {   // (their blocks take an SM each)
+                if (dn && leap("leapin") && leap_dense(s_T, j, *dn, kc.st)) return true;
+                if (rn && leap("leaprt") && leap_route(s_T, j, *rn, kc.st)) return true;
+            }
             if (solo_on(kc) && leap_mix(s_T, j, kc.st)) return false;
             with_T([&](auto tt) {
                 constexpr int T = decltype(tt)::value;
@@ -3382,11 +3404,11 @@ struct Engine {
                     const size_t sm = JointT<T>::SM;
                     const dim3 g(JRG, HC);
                     if (sent) {   // (leapput)
-                        k_w_joint<T, 0, 3, true><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
+                        k_w_joint<T, 0, JLB, true><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
                                                                           kc.w_part, kc.x_fw + o, kc.r_fw + o, kc.c, kc.d_jb);
                         return;
                     }
-                    k_w_joint<T><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
+                    k_w_joint<T, 0, JLB><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
                                                           kc.w_part, kc.x_fw + o, kc.r_fw + o, kc.c, kc.d_jb);
                 }
             });
