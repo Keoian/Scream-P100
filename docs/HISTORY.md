@@ -106,6 +106,20 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **30 Dec 2026 (afternoon):** 🤝 **Six contributions merged.**
+  - **q4e without P2P** (spamferkel, [#129](https://github.com/Megla123/Scream-P100/pull/129)): the 4-bit head that came with 404 Engine's kernels wrote into the other card's memory, so where the cards cannot reach each other the engine ended at its first token
+    ([#128](https://github.com/Megla123/Scream-P100/issues/128)). It stays off there now. With the exchange through host memory our two cards wrote the same 23 texts as card to card.
+  - **404 Engine's kernels on two Titan Xp** (dexmac221, [#130](https://github.com/Megla123/Scream-P100/pull/130)): the 56 blocks of `joint` wait for each other and GP102 has 30 SMs, so there two of them share one. Inside the engine, the same bits: a story 135.5 -> 153.7 tok/s,
+    code 159.0 -> 185.2; 153 through the server ([the switches](Q4E.md#titan-xp-sm_61-12-gb-cards)).
+  - **A token table that does not fit in RAM** (willtejeda, [#133](https://github.com/Megla123/Scream-P100/pull/133)): with `Q4E_TABLES_RAM=0` the rows of a window or a chunk are asked for together and without read-ahead. Two P100, 48 GB of RAM, a Q8_0 table of 21.8 GB on a
+    SATA SSD: new text 39-89 -> 169-293 tok/s, a first read of 38.8k tokens ~390 -> ~1,410. The same bits.
+  - **Reading over a narrow link** (willtejeda, [#132](https://github.com/Megla123/Scream-P100/pull/132)): `Q4E_PF_XHALF=2` sends the read's exchange in f16. Two P100, one of them on x4: a 30.8k prompt 1,476 -> 1,847 tok/s. Opt-in, for the bits change
+    ([how near they stay](Q4E.md#cards-on-a-narrow-link-the-reads-exchange-in-f16-30-dec-2026)).
+  - **The UD-Q4_K_XL that Unsloth serves now** (sbendhiba, [#127](https://github.com/Megla123/Scream-P100/pull/127)): its token table is Q8_0 instead of IQ4_NL, and q4e's token step on the cards did not know that type, so it went back to the processor, without a
+    word. Now it stays on the cards, with the same bits. `setup.sh` still downloads the file of 7 Dec.
+  - **DeepSeek's conversations on disk** (dexmac221, [#126](https://github.com/Megla123/Scream-P100/pull/126)): `DS4_PARK_DIR`. After a restart of the engine the next turn of a conversation of 69,586 tokens waits 2.95 s instead of 90.2 (RTX 4070 + RTX 3060). Our repair on top: when
+    `DS4_PARK_MIB` had no room for two conversations, the one on disk was never read back, because the one just parked still held its memory.
+  - We ran #126 on two small random models on one GTX 1660 and compared every P100 kernel of the four q4e changes with the ones before. The speeds are the contributors'.
 - **30 Dec 2026:** 🔆 **Muse Glimmer 1.5 writes 18 % faster at the same 125 W, after ideas of Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine).** Two P100, 16 prompts that had no part in the
   tuning: 84.5 -> **100.1 tok/s** on average (the slowest 54 -> 65, the fastest 116 -> 146), without drafts 52 -> **59**. Through the server new code 118 -> **139**, a file edit 162 -> **196**. Reading is the same, to the bit.
     - **From 404 Engine:** the next weights are asked for before the present ones are multiplied; fewer launches (8 a layer instead of 11), with no more code a window than an SM keeps; and the noise a sampled reply
