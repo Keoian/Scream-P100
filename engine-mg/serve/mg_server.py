@@ -211,7 +211,10 @@ class Dates:
       chat_template_kwargs.current_date or MG_CURRENT_DATE still wins.
     - the user message a request ends with gets the time it arrived, which the template's own render_timestamp / timestamp print as
       "[Tue 2026-12-29 09:15 MST] ", and keeps it on every later request: a stamp on each user turn, Meta's format, so the latest turn
-      tells the model the date and time. A user message the server did not see arrive (history from before) gets none, so a
+      tells the model the date and time. It counts as arriving now unless the same request came within KEEP (an hour: a retry, a
+      regenerate), so a new conversation that opens with an older one's words (an agent's or a cron job's daily prompt, "hello") gets
+      today, and the older one keeps its bytes: each entry also holds the stamp of the user turn before it and the conversation's date,
+      and a turn with another one behind it takes its stamp from that one's entry, which belongs to its own conversation only. A user message the server did not see arrive (history from before) gets none, so a
       conversation first seen with history keeps the prompt it had (today's date, as strftime_now gave it); one the client stamped (its
       own timestamp, or text that starts with such a stamp) is left as it is.
     - MG_DATES_FILE (default ~/.cache/mg_server/dates.json): history hashes and what they render, no message text; entries unused for
@@ -221,7 +224,7 @@ class Dates:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.d = {}   # history hash -> [what it renders, last used (s)]
+        self.d = {}   # history hash -> [its turn's stamp, last used, first seen, the stamp of the user turn before it, the conversation's date]
         if os.path.exists(path):
             try:
                 with open(path, encoding="utf-8") as f:
@@ -229,7 +232,7 @@ class Dates:
                 if not isinstance(d, dict):
                     raise ValueError("not a mapping")
                 old = time.time() - 90 * 86400
-                self.d = {k: v for k, v in d.items() if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str) and v[1] >= old}
+                self.d = {k: v for k, v in d.items() if isinstance(v, list) and len(v) == 5 and isinstance(v[0], str) and v[1] >= old}
             except (OSError, ValueError) as ex:
                 aside = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
                 os.replace(path, aside)
@@ -259,45 +262,56 @@ class Dates:
             t = next((x.get("text") or "" for x in c if isinstance(x, dict) and x.get("type") == "text"), "")
         return bool(STAMP_RE.match(t.lstrip()))
 
+    KEEP = 3600   # s: the same request again within this time (a retry, "regenerate") keeps its stamp
+
     def apply(self, messages, record=True):
         """-> (the messages, each new user turn with the time it arrived; the conversation's date, None without a user message)"""
         msgs = list(messages or [])
-        users = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"]
-        if not users:
-            return msgs, None
-        now, h, date, changed = time.time(), hashlib.sha256(), None, False
-        with self.lock:
-            for i, m in enumerate(msgs):
-                if not isinstance(m, dict):
-                    continue
+        turns, h = [], hashlib.sha256()   # the user turns: (index, the key of the history up to it)
+        for i, m in enumerate(msgs):
+            if isinstance(m, dict):
                 h.update(self._canon(m).encode() + b"\0")
-                if m.get("role") != "user":
-                    continue
-                key = h.hexdigest()[:32]
-                if i == users[0]:
-                    e = self.d.get("date:" + key)
-                    date = e[0] if e else time.strftime("%Y-%m-%d")
-                    if record:
-                        self.d["date:" + key], changed = [date, now], True
-                if self._stamped(m):
-                    continue
-                e = self.d.get(key)
-                st = e[0] if e else (time.strftime("%a %Y-%m-%d %H:%M %Z").strip() if i == len(msgs) - 1 else "")
-                if record:
-                    self.d[key], changed = [st, now], True
-                if st:
-                    msgs[i] = dict(m, render_timestamp=True, timestamp=st)
-            if changed:
-                tmp = self.path + ".tmp"
-                try:
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        json.dump(self.d, f)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(tmp, self.path)
-                except OSError as ex:
-                    print(f"mg_server: MG_DATES: writing {self.path} failed ({ex})", file=sys.stderr, flush=True)
+                if m.get("role") == "user":
+                    turns.append((i, h.hexdigest()[:32]))
+        if not turns:
+            return msgs, None
+        now, stamps = time.time(), [None] * len(turns)
+        with self.lock:
+            # a turn with another one behind it takes its stamp from that one's entry: its own may have been renewed since by another
+            # conversation that begins with the same words
+            old = [self.d.get(k) for _, k in turns]
+            if old[-1] and turns[-1][0] == len(msgs) - 1 and now - old[-1][2] > self.KEEP:
+                old[-1] = None   # it arrives now, not when somebody first wrote the same
+            date = next((e[4] for e in reversed(old) if e), None) or time.strftime("%Y-%m-%d")
+            for t, (i, k) in enumerate(turns):
+                nxt = old[t + 1] if t + 1 < len(turns) else None
+                if self._stamped(msgs[i]):
+                    stamps[t] = ""
+                elif nxt:
+                    stamps[t] = nxt[3]
+                elif old[t]:
+                    stamps[t] = old[t][0]
+                else:
+                    stamps[t] = time.strftime("%a %Y-%m-%d %H:%M %Z").strip() if i == len(msgs) - 1 else ""
+            for t, (i, k) in enumerate(turns):
+                if record and (t == len(turns) - 1 or k not in self.d or self.d[k][0] == stamps[t]):
+                    self.d[k] = [stamps[t], now, old[t][2] if old[t] else now, stamps[t - 1] if t else "", date]
+                if stamps[t]:
+                    msgs[i] = dict(msgs[i], render_timestamp=True, timestamp=stamps[t])
+            if record:
+                self._write()
         return msgs, date
+
+    def _write(self):
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.d, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except OSError as ex:
+            print(f"mg_server: MG_DATES: writing {self.path} failed ({ex})", file=sys.stderr, flush=True)
 
 
 DATES = None   # MG_DATES=1: a Dates, made at start
