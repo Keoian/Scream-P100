@@ -1380,6 +1380,7 @@ struct Reader {
             for (int c = 0; c < 2; ++c) CK(cudaEventSynchronize(cp[s][c]));
         kid = kid && pos0 + T + 1 <= en.kv_cache;   // (the MTP layer's rows one further; a chunk past the cache ends the identity)
         g_kid = kid;
+        en.ple_ask(toks, T, en.hist);
         for (int t = 0; t < T; ++t) {
             en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
             en.ple_rows(toks[t], h_pemb[s] + (size_t) t * N);
