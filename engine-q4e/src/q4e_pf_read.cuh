@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <type_traits>
 #ifdef Q4E_PF_CUBLAS
 #ifndef Q4E_TITAN
 #error "Q4E_PF_CUBLAS is for the f32 prompt path only (Q4E_TITAN: sm_52, sm_61 Titan Xp, sm_35); build with CUBLAS=1 and one of those ARCH"
@@ -186,9 +187,29 @@ T* dmal(size_t n, const char* who = __builtin_FUNCTION()) {
     return p;
 }
 
+#if Q4E_F32 && Q4E_P5000
+// Q4E_PF_DP4A=1: the sm_61 prompt-path products with int8 activations (q8 per 32 values) and native DP4A instead of f32
+// activations and FMAs (lossy; default off).  =2: only the expert products (MoeGU/MoeDown), Dense8/HcUp stay f32.  Only the
+// 32-token-tile shapes (all the P5000 production shapes except the 64-slot expert tile) have a DP4A kernel; others stay f32.
+inline int pf_dp4a_mode() {
+    static const int v = [] { const char* e = std::getenv("Q4E_PF_DP4A"); return e ? std::atoi(e) : 0; }();
+    return v;
+}
+#endif
 template <class P, int NT, int RG, int RL, int TL>
 void run_gemm(const P& p, dim3 g, cudaStream_t st) {
 #if Q4E_F32
+#if Q4E_P5000
+    constexpr int BT = (NT / RG) * TL;
+    if constexpr (BT == 32) {
+        const int dm = pf_dp4a_mode();
+        constexpr bool dense_prod = std::is_same<P, Dense8>::value || std::is_same<P, HcUp>::value;
+        if (dm && (dm != 2 || !dense_prod)) {
+            k_gemm32_dp4a<P, NT, RG, RL, TL><<<g, NT, 0, st>>>(p);
+            return;
+        }
+    }
+#endif
     k_gemm32<P, NT, RG, RL, TL><<<g, NT, 0, st>>>(p);   // f32 (GP104's FP16 is 1/64 of its f32)
 #else
 #ifdef Q4E_TITAN
@@ -395,8 +416,8 @@ inline void dense8(const Mat& m, int M, int K, int splits, const __half* X, int 
     if (dense8_g3(m, p, splits, st)) return;
 #endif
 #if Q4E_F32
-    (void) cfg;   // the f32 build's one dense tile: 128 rows x 32 tokens
-    run_gemm<Dense8, 128, 16, 8, 4>(p, dim3(cdiv(M, 128), cdiv(T, 32), splits), st);
+    (void) cfg;   // the f32 build's one dense tile: 256 threads, 128 rows x 32 tokens
+    run_gemm<Dense8, 256, 32, 4, 4>(p, dim3(cdiv(M, 128), cdiv(T, 32), splits), st);
 #else
     if (cfg == 1) run_gemm<Dense8, 128, 16, 8, 8>(p, dim3(cdiv(M, 128), cdiv(T, 64), splits), st);
     else if (cfg == 2) run_gemm<Dense8, 128, 8, 8, 4>(p, dim3(cdiv(M, 64), cdiv(T, 64), splits), st);
@@ -609,9 +630,10 @@ struct Chunk {
         k_pf_inject<<<cdiv(T, 2), 256, 0, b.st>>>(di.q8, di.q8d, b.res, norm, b.rs, b.li, T);
         k_pf_lo<<<T, LR, 0, b.st>>>(b.lip, (size_t) T * LR, b.li, b.lo);
         const HcUp p{up.q8, up.q8d, b.lo, T, LR, b.res, b.rs, norm, b.mixed, b.mixed_h};
-        // P100: tiles of 64 x 64 (5 Dec, 2,048 tokens: 1.259 ms against 1.353 with 128 x 64; the same sums); P5000: 128 x 32 f32
+        // P100: tiles of 64 x 64 (5 Dec, 2,048 tokens: 1.259 ms against 1.353 with 128 x 64; the same sums); P5000: 256 threads,
+        // 128 x 32 f32
 #if Q4E_F32
-        run_gemm<HcUp, 128, 16, 8, 4>(p, dim3(D / 128, cdiv(T, 32)), b.st);
+        run_gemm<HcUp, 256, 32, 4, 4>(p, dim3(D / 128, cdiv(T, 32)), b.st);
 #else
 #ifdef Q4E_G3
         if (hcup_g3(up, p, b.st)) return;
@@ -817,22 +839,42 @@ struct Chunk {
         k_pf_moe_scan<<<1, NEXP, 0, b.st>>>(b.cnt, b.off, b.tiles, b.ntiles, g_mbt);
         k_pf_moe_list<<<NEXP, 256, 0, b.st>>>(b.sel, 8 * T, b.off, b.list);
     }
-    // Q4E_PF_TSKIP=1 (6 Dec, off by default; the same bits): in an expert's tile the token groups with no slot leave the products
-    // out. Half a chunk's 8 T slots over 256 experts make about as many last tiles as full ones (T 1,024: 32 slots an expert), and
-    // each cost a whole tile. Whole warps drop out: 8 slots a warp in tiles of 32, 4 in tiles of 16, 16 in tiles of 64
+    // Q4E_PF_TSKIP (6 Dec): in an expert's tile the token groups with no slot leave the products out (the same written values).
+    // Off by default on P100/M40 (Q4E_PF_TSKIP=1 turns it on); the P5000 f32 tiles are built for it: on by default for the
+    // 256-thread shapes (Q4E_PF_TSKIP=0 turns it off), off for the 128-thread shapes unless =1. Half a chunk's 8 T slots over 256
+    // experts make about as many last tiles as full ones (T 1,024: 32 slots an expert), and each cost a whole tile. Whole warps
+    // drop out: 8 slots a warp in tiles of 32, 4 in tiles of 16, 16 in tiles of 64
     static int tskip() {
         static const int v = [] { const char* e = std::getenv("Q4E_PF_TSKIP"); return e && std::atoi(e) == 1 ? 1 : 0; }();
         return v;
     }
-    // tiles of g_mbt slots: 32 (128 threads, 128 weight rows x 32 slots), 16 (128 threads, 256 rows x 16 slots) or 64 (64 rows x 64)
+#if Q4E_F32
+    static int tskip32() {
+        static const int v = [] { const char* e = std::getenv("Q4E_PF_TSKIP"); return e ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
+        return v;
+    }
+    // gate|up: up to this chunk length the sparse 32-slot tiles win with the 256-thread shape (128 rows x 32 slots, 16 sums a
+    // thread; T 512: 22 % faster, T 768: 7 % faster, T 1,024: 3 % slower, T 2,048: 13 % slower against 128 threads x 32 sums);
+    // longer chunks keep 128 threads x 32 sums
+    static constexpr int gu256_maxt = 768;
+#endif
+    // tiles of g_mbt slots: 32 (P5000: 256 threads, 128 weight rows x 32 slots; P100/M40: 128 threads), 16 (128 threads, 256 rows
+    // x 16 slots) or 64 (128 threads, 64 rows x 64 slots)
     static void gu(Bufs& b, const Layer& L, int T) {
+#if Q4E_F32
+        const int ts = tskip32();
+        const bool gu256 = g_mbt != 64 && T <= gu256_maxt;
+        const MoeTiles mt{b.list, b.tiles, b.ntiles, ts >= 0 ? ts : (gu256 ? 1 : 0)};
+#else
         const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
+#endif
         const int maxt = 8 * T / g_mbt + NEXP;
         kq_dispatch(L.gu_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeGU<TY> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale};
 #if Q4E_F32
             if (g_mbt == 64) run_gemm<MoeGU<TY>, 128, 8, 8, 4>(p, dim3(maxt, 2 * FFH / 64), b.st);   // 64 rows x 64 slots
+            else if (gu256) run_gemm<MoeGU<TY>, 256, 16, 8, 2>(p, dim3(maxt, FFH / 64), b.st);   // 256 threads, 128 rows x 32 slots
             else run_gemm<MoeGU<TY>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);   // 128 rows x 32 slots (g_mbt 16 is clamped to 32)
 #else
 #ifdef Q4E_TITAN
@@ -854,14 +896,20 @@ struct Chunk {
         });
     }
     static void down(Bufs& b, const Layer& L, int T) {
+#if Q4E_F32
+        const int ts = tskip32();
+        const bool down256 = g_mbt != 64;
+        const MoeTiles mt{b.list, b.tiles, b.ntiles, ts >= 0 ? ts : (down256 ? 1 : 0)};
+#else
         const MoeTiles mt{b.list, b.tiles, b.ntiles, tskip()};
+#endif
         const int maxt = 8 * T / g_mbt + NEXP;
         kq_dispatch(L.d_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeDown<TY> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, FFH};
 #if Q4E_F32
             if (g_mbt == 64) run_gemm<MoeDown<TY>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
-            else run_gemm<MoeDown<TY>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+            else run_gemm<MoeDown<TY>, 256, 32, 4, 4>(p, dim3(maxt, N / 128), b.st);   // 256 threads, 128 rows x 32 slots
 #else
 #ifdef Q4E_TITAN
             const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE
@@ -941,6 +989,7 @@ struct Reader {
     Stage stage[2];            // [card] (two tiers)
     cudaStream_t xs[2];        // each card's exchange stream
     cudaEvent_t P[2][2], X[2][2];
+    cudaEvent_t H[2][2];               // Q4E_PF_XHALF: the partial sums for the other card made in f16
     cudaEvent_t M[2][2], G[2][2];      // Q4E_PF_HCSPLIT: a card's own rows of mixed made, the other card's rows copied to it
     cudaStream_t gs[2] = {nullptr, nullptr};   // Q4E_PF_GDNSIDE: each card's stream for the GDN recurrence
     cudaEvent_t GA[2][2], GB[2][2];            // a half's recurrence inputs made (main stream), its recurrence done (gs)
@@ -967,6 +1016,7 @@ struct Reader {
             for (int h = 0; h < 2; ++h) {
                 CK(cudaEventCreateWithFlags(&P[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&X[c][h], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&H[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&M[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&G[c][h], cudaEventDisableTiming));
                 if (c == h) CK(cudaEventCreateWithFlags(&SD[h], cudaEventDisableTiming));   // card h makes half h's selection
@@ -1140,8 +1190,42 @@ struct Reader {
         v.full += (size_t) r0 * N;
         return v;
     }
+    // Q4E_PF_XHALF=1 / 2 (30 Dec; off without it; needs Q4E_PF_HCSPLIT): the exchanges of the own rows in f16, for cards on narrow
+    // links (x4, x8, Gen2), where the read waits for them. 1: the partial sums (3/4 of the bytes over the link). 2: mixed too
+    // (half the bytes); both cards then go on from mixed rounded to f16, so that they route and select alike. Not the same bits
+    static int xhalf() {
+        static const int v = [] {
+            const char* e = std::getenv("Q4E_PF_XHALF");
+            const int x = e ? std::atoi(e) : 0;
+            return x == 1 || x == 2 ? x : 0;
+        }();
+        return v;
+    }
+    // send_own in f16. No memory of its own: on each card the other card's rows of part and full are free here (recv = full, and
+    // only the own rows of full are written). The rows to send are made in full's, the rows that come land in part's once those
+    // are converted
+    void send_own_half(int h, int T) {
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(en.k[c].dev));
+            CK(cudaEventRecord(P[c][h], en.k[c].st));
+            const size_t o = (size_t) own0(1 - c, T) * N, n = (size_t) ownn(1 - c, T) * N;
+            CK(cudaStreamWaitEvent(xs[c], P[c][h], 0));
+            k_pf_half<<<128, 256, 0, xs[c]>>>(b[c][h].part + o, (__half*) (b[c][h].full + o), n);
+            CK(cudaEventRecord(H[c][h], xs[c]));
+        }
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(en.k[c].dev));
+            const size_t o = (size_t) own0(c, T) * N, n = (size_t) ownn(c, T) * N, f = (size_t) own0(1 - c, T) * N;
+            __half* in = (__half*) (b[c][h].part + f);
+            CK(cudaStreamWaitEvent(xs[c], H[1 - c][h], 0));
+            CK(cudaMemcpyPeerAsync(in, en.k[c].dev, b[1 - c][h].full + o, en.k[1 - c].dev, n * 2, xs[c]));
+            k_pf_add_half<<<128, 256, 0, xs[c]>>>(b[c][h].part + o, in, b[c][h].full + o, n);
+            CK(cudaEventRecord(X[c][h], xs[c]));
+        }
+    }
     // send for the cards' own rows: a card pulls the other's partial sums of its rows and adds them (card 0's + card 1's, as send)
     void send_own(int h, int T) {
+        if (xhalf()) return send_own_half(h, T);
         for (int c = 0; c < 2; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             CK(cudaEventRecord(P[c][h], en.k[c].st));
@@ -1188,8 +1272,13 @@ struct Reader {
             const size_t o = (size_t) own0(1 - c, T) * N, n = (size_t) ownn(1 - c, T) * N;
             CK(cudaStreamWaitEvent(xs[c], M[c][h], 0));   // (its own stream past the last layer's reads of these rows)
             CK(cudaStreamWaitEvent(xs[c], M[1 - c][h], 0));
-            CK(cudaMemcpyPeerAsync(b[c][h].mixed + o, en.k[c].dev, b[1 - c][h].mixed + o, en.k[1 - c].dev, n * 4, xs[c]));
-            k_pf_f16<<<128, 256, 0, xs[c]>>>(b[c][h].mixed + o, b[c][h].mixed_h + o, n);
+            if (xhalf() == 2) {   // the mixer made its rows in f16 too; f32 from f16 for every row, alike on both cards
+                CK(cudaMemcpyPeerAsync(b[c][h].mixed_h + o, en.k[c].dev, b[1 - c][h].mixed_h + o, en.k[1 - c].dev, n * 2, xs[c]));
+                k_pf_f32<<<128, 256, 0, xs[c]>>>(b[c][h].mixed_h, b[c][h].mixed, (size_t) T * N);
+            } else {
+                CK(cudaMemcpyPeerAsync(b[c][h].mixed + o, en.k[c].dev, b[1 - c][h].mixed + o, en.k[1 - c].dev, n * 4, xs[c]));
+                k_pf_f16<<<128, 256, 0, xs[c]>>>(b[c][h].mixed + o, b[c][h].mixed_h + o, n);
+            }
             CK(cudaEventRecord(G[c][h], xs[c]));
         }
     }
@@ -1291,6 +1380,7 @@ struct Reader {
             for (int c = 0; c < 2; ++c) CK(cudaEventSynchronize(cp[s][c]));
         kid = kid && pos0 + T + 1 <= en.kv_cache;   // (the MTP layer's rows one further; a chunk past the cache ends the identity)
         g_kid = kid;
+        en.ple_ask(toks, T, en.hist);
         for (int t = 0; t < T; ++t) {
             en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
             en.ple_rows(toks[t], h_pemb[s] + (size_t) t * N);
@@ -1516,11 +1606,17 @@ struct Reader {
         }
         d2_from = std::max(pos0, pos0 + n - D2WIN);
         int prev = -1, ps = 0;   // the chunk before: its end (tokens), its set
+        // pin='s prefix end inside this read (pin=): the chunk that would cross it ends there and a host checkpoint is
+        // taken there (Strata's checkpoint at the boundary); -1: this read does not pass it
+        const int pe = en.pin_boundary(ids, n, pos0);
         for (int i = 0; i < n;) {
-            const int T = std::min(TM, n - i), s = nchunk & 1;
+            int T = std::min(TM, n - i);
+            if (pe > 0 && pos0 + i < pe && pe < pos0 + i + T) T = pe - (pos0 + i);
+            const int s = nchunk & 1;
             chunk(ids + i, T, pos0 + i);
-            const int ce = Engine::ckp_every();   // a host checkpoint at the chunk that crosses a multiple of ce positions
-            if (ce > 0 && (pos0 + i + T) / ce > (pos0 + i) / ce) en.save_hckpt();
+            const int ce = Engine::ckp_every();   // a host checkpoint at the chunk that crosses a multiple of ce positions,
+            if ((pe > 0 && pos0 + i + T == pe) || (ce > 0 && (pos0 + i + T) / ce > (pos0 + i) / ce))   // or at pin='s boundary
+                en.save_hckpt();
             collect();
             i += T;
             if (prev >= 0) {
@@ -1591,6 +1687,9 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
                  cv ? "" : slots ? " (the slots take the memory)" : " (by the free memory)", (f0 - f1) / 1e9, f1 / 1e9, mtp ? ", the MTP layer's cache too" : "");
     if (Reader::hcsplit())
         std::fprintf(stderr, "q4e: Q4E_PF_HCSPLIT=%d: the read's mixers over each card's own rows (after PLE layer %d)\n", Reader::hcsplit(), r->ple_last);
+    if (Reader::xhalf())
+        std::fprintf(stderr, Reader::hcsplit() ? "q4e: Q4E_PF_XHALF=%d: the read's exchanges of the own rows in f16\n"
+                                               : "q4e: Q4E_PF_XHALF=%d has no effect without Q4E_PF_HCSPLIT\n", Reader::xhalf());
     return r;
 }
 

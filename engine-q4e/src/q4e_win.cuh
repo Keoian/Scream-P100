@@ -121,7 +121,8 @@ constexpr int TS = 16, TG = 5;   // TS: every window size has its own graph (4 D
 // issued at once; the grid may be smaller than the rows (the warps loop). Dynamic shared memory: TT * (KK + KK / 8) floats.
 // WPB (8 Dec, Q4E_ON=gq8w): warps a block; 16 for T >= 3, where x leaves room for one or two blocks an SM (T 4: 37 KB, 8 warps)
 // and the warps wait on their rows. A row is still one warp's, its sums the same
-template <int RPW, int KK, int TT, bool ZG = false, int WPB = 8>
+// DC (28 Dec, Q4E_ON=i2f): how its bytes become floats (s8x4d)
+template <int RPW, int KK, int TT, bool ZG = false, int WPB = 8, int DC = 0>
 __global__ void __launch_bounds__(WPB * 32) k_gq8(const int8_t* __restrict__ q, const __half* __restrict__ d, const float* __restrict__ X, int ldx,
                                              float* __restrict__ Y, int ldy, int M, float scale, int acc, const float* __restrict__ gs,
                                              int gstride, int ldw = 0, size_t ysplit = 0) {
@@ -168,7 +169,7 @@ __global__ void __launch_bounds__(WPB * 32) k_gq8(const int8_t* __restrict__ q, 
                 const uint32_t u[4] = {(uint32_t) w[i][j].x, (uint32_t) w[i][j].y, (uint32_t) w[i][j].z, (uint32_t) w[i][j].w};
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const float4 f = s8x4(u[k]);
+                    const float4 f = s8x4d<DC>(u[k]);
                     wf[i][4 * k] = f.x, wf[i][4 * k + 1] = f.y, wf[i][4 * k + 2] = f.z, wf[i][4 * k + 3] = f.w;
                 }
             }
@@ -858,6 +859,7 @@ __global__ void __launch_bounds__(256) k_bk(const uint8_t* __restrict__ W, size_
 }
 
 // ---------------------------------------------------------------- per-token pieces over the window (blockIdx.y = t)
+__global__ void k_w_nop() {}   // a launch that does nothing (Engine::beside)
 __global__ void k_w_init(const float* __restrict__ e, float* __restrict__ res, float* __restrict__ sqp, const int* __restrict__ pT) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
@@ -1092,7 +1094,8 @@ __global__ void __launch_bounds__(256) k_w_hc2c(const float* __restrict__ res, c
 // each 256-value chunk's sum of squares as k_w_combine's blocks make it; block x 0 leaves them in sqp_w and the inject in injp
 // PW (7 Dec): a warp's first rows of di loaded before the staging (in flight while xs is made; the same sums). mb_hc: slower (T 1
 // 8.9 against 7.2 us), the windows do not use it
-template <int RPW, int TT, bool CB = false, int WPB = 8, bool ZG = false, bool PW = false>
+// DC (28 Dec, Q4E_ON=i2f): how its bytes become floats (s8x4d)
+template <int RPW, int TT, bool CB = false, int WPB = 8, bool ZG = false, bool PW = false, int DC = 0>
 __global__ void __launch_bounds__(WPB * 32) k_hcA(const float* __restrict__ res, const float* __restrict__ w, const float* __restrict__ sqp, float eps,
                                              const int8_t* __restrict__ q, const __half* __restrict__ d, int M, float* __restrict__ lip,
                                              const float* __restrict__ out = nullptr, const float* __restrict__ li = nullptr,
@@ -1208,7 +1211,7 @@ __global__ void __launch_bounds__(WPB * 32) k_hcA(const float* __restrict__ res,
                 const uint32_t u[4] = {(uint32_t) wq[i][j].x, (uint32_t) wq[i][j].y, (uint32_t) wq[i][j].z, (uint32_t) wq[i][j].w};
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const float4 f = s8x4(u[k]);
+                    const float4 f = s8x4d<DC>(u[k]);
                     wf[i][4 * k] = f.x, wf[i][4 * k + 1] = f.y, wf[i][4 * k + 2] = f.z, wf[i][4 * k + 3] = f.w;
                 }
             }
@@ -1262,7 +1265,8 @@ __global__ void __launch_bounds__(WPB * 32) k_hcA(const float* __restrict__ res,
 // (CB: res = res + out 2 sigmoid(injp) made here, the same bits as k_w_combine, and written back: one lane a (t, stream, column))
 // (lo_g: silu(li) made by k_hcA's last block, 36 floats a 32 (float4 reads); nullptr: made here from the 4 partials)
 // PW (7 Dec): the rows of up loaded before lo is staged (in flight while it is made; the same sums; mb_hc: no faster, not used)
-template <int TT, int CPB, bool CB = false, bool ZG = false, bool PW = false>
+// DC (28 Dec, Q4E_ON=i2f): how its bytes become floats (s8x4d)
+template <int TT, int CPB, bool CB = false, bool ZG = false, bool PW = false, int DC = 0>
 __global__ void __launch_bounds__(CPB * 8) k_hcB(float* __restrict__ res, const float* __restrict__ w, const float* __restrict__ sqp, float eps,
                                                  const float* __restrict__ lip, float* __restrict__ li, const int8_t* __restrict__ q,
                                                  const __half* __restrict__ d, float* __restrict__ mixed, const float* __restrict__ out = nullptr,
@@ -1337,7 +1341,7 @@ __global__ void __launch_bounds__(CPB * 8) k_hcB(float* __restrict__ res, const 
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int4 w4 = wv[s4][u];
-            const float4 f0 = s8x4((uint32_t) w4.x), f1 = s8x4((uint32_t) w4.y), f2 = s8x4((uint32_t) w4.z), f3 = s8x4((uint32_t) w4.w);
+            const float4 f0 = s8x4d<DC>((uint32_t) w4.x), f1 = s8x4d<DC>((uint32_t) w4.y), f2 = s8x4d<DC>((uint32_t) w4.z), f3 = s8x4d<DC>((uint32_t) w4.w);
             wf[16 * u + 0] = f0.x, wf[16 * u + 1] = f0.y, wf[16 * u + 2] = f0.z, wf[16 * u + 3] = f0.w;
             wf[16 * u + 4] = f1.x, wf[16 * u + 5] = f1.y, wf[16 * u + 6] = f1.z, wf[16 * u + 7] = f1.w;
             wf[16 * u + 8] = f2.x, wf[16 * u + 9] = f2.y, wf[16 * u + 10] = f2.z, wf[16 * u + 11] = f2.w;
@@ -1787,10 +1791,36 @@ struct MTab {
     int slot[TMAX], o[TMAX], r[TMAX], b[TMAX], pos[TMAX];   // entry e: its slot, first row, rows, first snapshot row, first position
     int re[TMAX];          // row t's entry
 };
+// ---- K/V in two tiers (5 Dec, long contexts): every position's K and V (f16, this card's head) in mapped host memory, and on the card
+// a cache of blocks of 4 positions. bt [(npos + 3) / 4]: a block's slot in the cache (-1: host memory only, -2: being filled), own
+// [cb]: a slot's block, hand: the slot looked at next, ref [cb]: a window's attention read the slot since the hand passed it (a
+// clock: such a slot is passed over once; 5 Dec: first in first out evicted the blocks every token picks, and the windows deep in a
+// conversation read them from host memory again and again). Without bt the card holds every position at its own row.
+// npos: the tier's positions (MAXPOS for slot 0's main layers, MAXPOS + 1 for its MTP layer; an extra slot's context, its MTP
+// layer's one position past). idn (formerly one int a card for
+// all its layers): 1 while the cache is the identity, block b in slot b for every b < cb, with the card's rows the same as host
+// memory's (k_kv_ident, Engine::kv_reident): the windows read the card's rows as in one tier (k_w_attn3 had been 2.4x slower through
+// bt at pos 200), k_kv_claim and k_kv_fill do nothing until a window needs a slot past the cache (k_kv_claim sets 0 then; the
+// clock's hand at slot 0 evicts the oldest blocks first). Slot 0 shares kc.kv_idn across its layers; a host-tiered extra slot has
+// its own idn shared across that slot's layers.
+struct KvTier {
+    __half *Kh = nullptr, *Vh = nullptr;
+    int *bt = nullptr, *own = nullptr;
+    unsigned* hand = nullptr;
+    unsigned char* ref = nullptr;
+    int* fl = nullptr;   // k_kv_fill's list for k_kv_copy: the count, then KV_MISS blocks and their slots (nullptr: k_kv_fill copies)
+    int* idn = nullptr;
+    int cb = 0;
+    int npos = 0;        // positions K / V exist for (bt has (npos + 3) / 4 ints)
+    // Q4E_ON=kvrows (6 Dec; a window's own copy of the tier, never the layer's): [TMAX][plstride], k_kv_fill leaves every entry of the
+    // window's lists resolved for k_w_attn3, r >= 0: row r of the card's, else position ~r in host memory
+    int* rl = nullptr;
+};
 // a slot's state in a layer (slot 0's: the Layer's fields)
 struct SPtr {
     float *S = nullptr, *conv = nullptr, *ple = nullptr;
     __half *Kc = nullptr, *Vc = nullptr, *Kraw = nullptr, *Kpool = nullptr;
+    KvTier kt;                   // the slot's K/V tier (bt null: Kc / Vc hold every position)
     const int* rtab = nullptr;   // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
 };
 __device__ __forceinline__ int mt_pos(const MTab* mt, int t) {
@@ -3135,27 +3165,6 @@ __global__ void __launch_bounds__(1024) k_sel_fin(const float* __restrict__ sc, 
     if (threadIdx.x < 4) sb.cnt[t * 4 + threadIdx.x] = 0;
 }
 
-// ---- K/V in two tiers (5 Dec, long contexts): every position's K and V (f16, this card's head) in mapped host memory, and on the card
-// a cache of blocks of 4 positions. bt [MAXPOS / 4]: a block's slot in the cache (-1: host memory only, -2: being filled), own [cb]: a
-// slot's block, hand: the slot looked at next, ref [cb]: a window's attention read the slot since the hand passed it (a clock: such
-// a slot is passed over once; 5 Dec: first in first out evicted the blocks every token picks, and the windows deep in a
-// conversation read them from host memory again and again). Without bt the card holds every position at its own row.
-// idn (6 Dec, one int a card for all its layers): 1 while the cache is the identity, block b in slot b for every b < cb, with the
-// card's rows the same as host memory's (k_kv_ident, Engine::kv_reident): the windows read the card's rows as in one tier (k_w_attn3
-// had been 2.4x slower through bt at pos 200), k_kv_claim and k_kv_fill do nothing until a window needs a slot past the cache
-// (k_kv_claim sets 0 then; the clock's hand at slot 0 evicts the oldest blocks first)
-struct KvTier {
-    __half *Kh = nullptr, *Vh = nullptr;
-    int *bt = nullptr, *own = nullptr;
-    unsigned* hand = nullptr;
-    unsigned char* ref = nullptr;
-    int* fl = nullptr;   // k_kv_fill's list for k_kv_copy: the count, then KV_MISS blocks and their slots (nullptr: k_kv_fill copies)
-    int* idn = nullptr;
-    int cb = 0;
-    // Q4E_ON=kvrows (6 Dec; a window's own copy of the tier, never the layer's): [TMAX][plstride], k_kv_fill leaves every entry of the
-    // window's lists resolved for k_w_attn3, r >= 0: row r of the card's, else position ~r in host memory
-    int* rl = nullptr;
-};
 // the cache as the identity: block b in slot b for b < cb, the rest in host memory, every slot unreferenced, the hand at slot 0, idn 1
 // (the rows of the slots must be host memory's already, or be written before they are read)
 __global__ void k_kv_ident(KvTier kt, int nb) {
@@ -3240,13 +3249,13 @@ __device__ void kv_take_warp(const KvTier& kt, const int* blk, int* slot, int n,
 }
 // the window's blocks (positions pos0 .. pos0 + T - 1) get slots where they have none (kv_take_warp, the window's blocks passed
 // over); such a block begun before pos0 gets its earlier positions from host memory. One warp, before k_w_attn_prep writes the
-// window's K and V
-__global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTier kt, const int* __restrict__ ppos, const int* __restrict__ pT) {
-    const int pos0 = ppos[0], T = pT[0], lane = threadIdx.x;
-    if (T <= 0) return;   // a window of several conversations without slot 0's
+// window's K and V. nb / sl: the warp's shared work lists (at least the window's blocks)
+__device__ __forceinline__ void kv_claim_range(__half* __restrict__ K, __half* __restrict__ V, const KvTier& kt, int pos0, int T, int* nb,
+                                               int* sl) {
+    if (T <= 0 || !kt.bt) return;
+    const int lane = threadIdx.x;
     const int b0 = pos0 >> 2, b1 = (pos0 + T - 1) >> 2;
     if (*(volatile int*) kt.idn && b1 < kt.cb) return;   // the identity holds the window's blocks
-    __shared__ int nb[1100], sl[1100];   // the blocks without a slot (a read's half: up to 1,026), their new slots
     int n = 0;
     for (int base = b0; base <= b1; base += 32) {   // in block order
         const int b = base + lane;
@@ -3270,6 +3279,23 @@ __global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTie
                 *(uint2*) (V + o) = *(const uint2*) (kt.Vh + h);
             }
     }
+}
+// the window's blocks (positions pos0 .. pos0 + T - 1) get slots where they have none (kv_take_warp, the window's blocks passed
+// over); such a block begun before pos0 gets its earlier positions from host memory. One warp, before k_w_attn_prep writes the
+// window's K and V
+__global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTier kt, const int* __restrict__ ppos, const int* __restrict__ pT) {
+    __shared__ int nb[1100], sl[1100];   // the blocks without a slot (a read's half: up to 1,026), their new slots
+    kv_claim_range(K, V, kt, ppos[0], pT[0], nb, sl);
+}
+// the window's blocks for every entry of a multi window: each entry's slot has its own tier (slot 0's or a host-tiered extra slot's)
+__global__ void k_kv_claim_mt(const MTab* __restrict__ mt, const SPtr* __restrict__ sp) {
+    const int e = blockIdx.x;
+    if (e >= mt->n) return;
+    const int s = mt->slot[e];
+    const KvTier kt = sp[s].kt;
+    if (!kt.bt) return;
+    __shared__ int nb[1100], sl[1100];
+    kv_claim_range(sp[s].Kc, sp[s].Vc, kt, mt->pos[e], mt->r[e], nb, sl);
 }
 // the window's selected blocks that were read from host memory are copied into the cache (at most maxmiss a launch, the rest stay in
 // host memory): blocks marked -2 once (atomicCAS), slots taken in order by one thread, then a warp a block copies its 4 positions'
@@ -3357,6 +3383,100 @@ __global__ void __launch_bounds__(256) k_kv_copy(__half* __restrict__ K, __half*
         if (lane == 0) kt.bt[b] = s;
     }
 }
+// k_kv_fill for a multi window: every entry's rows go to its own slot's tier. One block a layout entry (its slot's rows are
+// contiguous); each slot's fill table is cleared first, so a slot with no selected block this window copies nothing
+__global__ void __launch_bounds__(1024) k_kv_fill_mt(const MTab* __restrict__ mt, const SPtr* __restrict__ sp, const int* __restrict__ pl,
+                                                     const int* __restrict__ pln, int plstride, int maxmiss) {
+    const int e = blockIdx.x;
+    if (e >= mt->n) return;
+    const int s = mt->slot[e];
+    const KvTier kt = sp[s].kt;
+    if (!kt.bt) return;
+    __shared__ int miss[KV_MISS], slot[KV_MISS], nmiss;
+    if (*(volatile int*) kt.idn) {   // the identity: every picked block is on the card
+        if (kt.fl && threadIdx.x == 0) kt.fl[0] = 0;
+        return;
+    }
+    if (threadIdx.x == 0) nmiss = 0;
+    __syncthreads();
+    __half* K = sp[s].Kc;
+    __half* V = sp[s].Vc;
+    const int T = mt->r[e], o = mt->o[e];
+    for (int j = 0; j < T; ++j) {
+        const int t = o + j;
+        if (pln[t] <= 0) continue;
+        for (int k = threadIdx.x; k < QSA_TOP; k += blockDim.x) {
+            const int b = pl[(size_t) t * plstride + 4 * k] >> 2;
+            const int sb = ((volatile int*) kt.bt)[b];
+            if (sb >= 0 && kt.ref) kt.ref[sb] = 1;   // picked and on the card: the clock passes it over
+            if (sb != -1 || atomicCAS(kt.bt + b, -1, -2) != -1) continue;
+            const int i = atomicAdd(&nmiss, 1);
+            if (i < maxmiss) miss[i] = b;
+            else kt.bt[b] = -1;
+        }
+    }
+    __syncthreads();
+    const int n = min(nmiss, maxmiss);
+    if (threadIdx.x < 32) kv_take_warp(kt, miss, slot, n, 1, 0, true);
+    __syncthreads();
+    if (kt.fl) {   // k_kv_copy copies them
+        for (int i = threadIdx.x; i < n; i += blockDim.x) kt.fl[1 + i] = miss[i], kt.fl[1 + KV_MISS + i] = slot[i];
+        if (threadIdx.x == 0) kt.fl[0] = n;
+        if (!kt.rl) return;
+    } else {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int i = warp; i < n; i += 32) {
+            const int b = miss[i], sl = slot[i];
+            for (int q = lane; q < 4 * 64; q += 32) {   // 4 positions x 64 groups of 4 values
+                const size_t d = (size_t) sl * 4 * 256 + 4 * q, h = (size_t) b * 4 * 256 + 4 * q;
+                *(uint2*) (K + d) = *(const uint2*) (kt.Kh + h);
+                *(uint2*) (V + d) = *(const uint2*) (kt.Vh + h);
+            }
+        }
+        __threadfence();
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) kt.bt[miss[i]] = slot[i];
+    if (!kt.rl) return;
+    __syncthreads();
+    for (int j = 0; j < T; ++j) {
+        const int t = o + j, nt = pln[t];
+        if (nt <= 0) continue;
+        const int* pt = pl + (size_t) t * plstride;
+        int* rt = kt.rl + (size_t) t * plstride;
+        for (int k = threadIdx.x; k < nt; k += blockDim.x) {
+            const int p = pt[k], sb = ((volatile int*) kt.bt)[p >> 2];
+            rt[k] = sb >= 0 ? 4 * sb + (p & 3) : ~p;
+            if (sb >= 0 && kt.ref) kt.ref[sb] = 1;
+        }
+    }
+}
+// k_kv_copy for a multi window: every entry's slot's fill table, a warp a block (grid (16, TMAX): one entry a blockIdx.y)
+__global__ void __launch_bounds__(256) k_kv_copy_mt(const MTab* __restrict__ mt, const SPtr* __restrict__ sp) {
+    const int e = blockIdx.y;
+    if (e >= mt->n) return;
+    const int s = mt->slot[e];
+    const KvTier kt = sp[s].kt;
+    if (!kt.fl) return;
+    const int n = kt.fl[0], lane = threadIdx.x & 31;
+    __half* K = sp[s].Kc;
+    __half* V = sp[s].Vc;
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
+        const int b = kt.fl[1 + i], sl = kt.fl[1 + KV_MISS + i];
+        const uint4* kh = (const uint4*) (kt.Kh + (size_t) b * 4 * 256);
+        const uint4* vh = (const uint4*) (kt.Vh + (size_t) b * 4 * 256);
+        uint4* kc = (uint4*) (K + (size_t) sl * 4 * 256);
+        uint4* vc = (uint4*) (V + (size_t) sl * 4 * 256);
+        uint4 a[4], c[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) a[u] = kh[lane + 32 * u], c[u] = vh[lane + 32 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kc[lane + 32 * u] = a[u], vc[lane + 32 * u] = c[u];
+        __threadfence();
+        __syncwarp();
+        if (lane == 0) kt.bt[b] = sl;
+    }
+}
 
 // attention over the window by tiles of 32 positions (the 8 q heads together): blocks (ATT_G, T); a tile's K rows staged in shared
 // memory (stride 257: no bank conflicts), thread (head, position) makes a score, the tile's softmax per head merged into the block's
@@ -3372,11 +3492,11 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     int pos;
-    if constexpr (MS) {   // the row's slot's K / V (slot 0's in two tiers when it has them)
+    if constexpr (MS) {   // the row's slot's K / V and tier (slot 0's in two tiers when it has them)
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        kt = sp[s].kt;
     } else {
         pos = ppos[0] + t;
     }
@@ -3509,7 +3629,7 @@ __global__ void __launch_bounds__(256, F ? 1 : 2) k_w_attn3p(const float* __rest
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        kt = sp[s].kt;
     } else {
         pos = ppos[0] + t;
     }
@@ -3713,11 +3833,11 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
     if (t >= pT[0]) return;
     int pos;
     const int* rt;
-    if constexpr (MS) {   // the row's slot's K / V (slot 0's in two tiers when it has them)
+    if constexpr (MS) {   // the row's slot's K / V and tier (slot 0's in two tiers when it has them)
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        kt = sp[s].kt;
         rt = sp[s].rtab;
     } else {
         pos = ppos[0] + t;
@@ -3980,8 +4100,8 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
         float a00 = 0.f, a01 = 0.f, a10 = 0.f, a11 = 0.f;
 #pragma unroll
         for (int wi = 0; wi < 8; ++wi) {
-            const float4 f0 = u8x4((r.wl[wi] & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh0) & 0x03030303u) << 4), 32.f);
-            const float4 f1 = u8x4(((r.wl[wi] >> 4) & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh1) & 0x03030303u) << 4), 32.f);
+            const float4 f0 = u8x4v32((r.wl[wi] & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh0) & 0x03030303u) << 4));
+            const float4 f1 = u8x4v32(((r.wl[wi] >> 4) & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh1) & 0x03030303u) << 4));
             const float4 xa = *(const float4*) (xq + 4 * wi), xb = *(const float4*) (xq + 32 + 4 * wi);
             if (wi < 4) {
                 a00 += f0.x * xa.x, a10 += f1.x * xb.x;
@@ -3998,7 +4118,7 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
         const int r0 = 8 * n + 2 * o, r1 = 8 * n + 2 * (o + 2);
         const int c0 = (int8_t) byte_u4(r.sv, r0), c1 = (int8_t) byte_u4(r.sv, r0 + 1), c2 = (int8_t) byte_u4(r.sv, r1),
                   c3 = (int8_t) byte_u4(r.sv, r1 + 1);
-        return r.d * (c0 * a00 + c1 * a01 + c2 * a10 + c3 * a11);
+        return (r.d * HCV) * (c0 * a00 + c1 * a01 + c2 * a10 + c3 * a11);
     } else {
         int sc0, m0, sc1, m1;
         kq_scale_min(2 * q, r.hd, sc0, m0);
@@ -4015,14 +4135,14 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
                 lo |= ((r.hh[wi] >> (2 * q)) & 0x01010101u) << 4;
                 hi |= ((r.hh[wi] >> (2 * q + 1)) & 0x01010101u) << 4;
             }
-            const float4 fl = u8x4(lo, 0.f), fh = u8x4(hi, 0.f);
+            const float4 fl = u8x4v(lo), fh = u8x4v(hi);
             const float4 xa = *(const float4*) (xq + 4 * wi), xb = *(const float4*) (xq + 32 + 4 * wi);
             a0 += fl.x * xa.x, a1 += fh.x * xb.x;
             a0 += fl.y * xa.y, a1 += fh.y * xb.y;
             a0 += fl.z * xa.z, a1 += fh.z * xb.z;
             a0 += fl.w * xa.w, a1 += fh.w * xb.w;
         }
-        return d * (sc0 * a0 + sc1 * a1) - dm * (m0 * s0 + m1 * s1);
+        return (d * HCV) * (sc0 * a0 + sc1 * a1) - dm * (m0 * s0 + m1 * s1);
     }
 }
 // gate|up: blocks (t, row group), RPW rows a warp. GS (IQ3_S only, 12 Dec): the block copies IQ3_S's grid (2 KB) into shared
@@ -4768,13 +4888,13 @@ __global__ void k_fold_tok(const float* __restrict__ am, unsigned long long* pee
     __syncwarp();
     if (t == 0) cnt[0] = k + 1;
 }
-// a token row of the IQ4_NL table (page-locked host memory, mapped) to f32 as the host's iq4nl_row makes it; blocks T. Q6: the
-// Q6_K table of UD-Q5_K_XL (12 Dec) as the host's deq_k_row makes it: (d * sc) * (q - 32), the same two roundings
-template <bool Q6 = false>
+// a token row of the IQ4_NL table (page-locked host memory, mapped) to f32 as the host's iq4nl_row makes it; blocks T. MODE 1: the
+// Q6_K table of UD-Q5_K_XL (12 Dec) as the host's deq_k_row makes it: (d * sc) * (q - 32), the same two roundings. MODE 2: Q8_0 (UD 3.5)
+template <int MODE = 0>
 __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ tab, size_t rb, const int* __restrict__ tok, float* __restrict__ e) {
     const int t = blockIdx.x;
     const uint8_t* row = tab + (size_t) tok[t] * rb;
-    if constexpr (Q6) {
+    if constexpr (MODE == 1) {
         for (int j = threadIdx.x; j < N; j += 256) {
             const uint8_t* b = row + 210 * (j >> 8);
             const int i = j & 255, n2 = i >> 7, part = (i >> 5) & 3, l = i & 31, is = l >> 4;
@@ -4788,6 +4908,17 @@ __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ ta
             const int q = ((part & 2 ? lo >> 4 : lo & 0xF) | (((qh[l] >> (2 * part)) & 3) << 4)) - 32;
             const float ds = d * (float) sc[is + 2 * part];
             e[(size_t) t * N + j] = ds * (float) q;
+        }
+        return;
+    }
+    if constexpr (MODE == 2) {
+        for (int j = threadIdx.x; j < N; j += 256) {
+            const int b = j >> 5, l = j & 31;
+            const uint8_t* p = row + 34 * b;
+            __half_raw r;
+            r.x = (unsigned short) (p[0] | (p[1] << 8));
+            const float d = __half2float(__half(r));
+            e[(size_t) t * N + j] = d * (float) (int8_t) p[2 + l];
         }
         return;
     }

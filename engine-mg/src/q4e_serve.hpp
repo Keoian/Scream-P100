@@ -88,8 +88,17 @@ public:
     }
     // draft() itself decides how many drafts pay (engine-mg, 21 Dec): the loop then offers it the whole window every time
     virtual bool plans_drafts() const { return false; }
+    // Q4E_COUPLE (after 404 Engine; mg_noise.hpp): the draft head picks with this noise from the next draft on, as the reply's own picks do (temp 0: greedy again);
+    // false: this engine's head does not know it. top_p: the reply's (words outside it are never drawn)
+    virtual bool noise(float temp, uint64_t seed, float top_p) {
+        (void) temp, (void) seed, (void) top_p;
+        return false;
+    }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
+    // VRAM mib [gpu=N] (engine-mg with MG_VRAM_ELASTIC): lend VRAM to another program on card N between requests; mib <= 0 takes it back
+    virtual std::string vram(long, int) { throw std::runtime_error("VRAM: q4e has no elastic expert cache"); }
+    virtual bool vram_lent() const { return false; }
     // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
     // have had their say; 0: none). The INFO line prints it, so what the banner says is what the engine holds
     virtual long conversation_cache_mib() const { return 0; }
@@ -209,6 +218,7 @@ struct GenRequest {
     int slot = -1;   // BGEN's slot (GEN: -1)
     int max_new = 0;
     Sampling s;
+    std::optional<uint64_t> couple;   // the reply's noise (Q4E_COUPLE, a temperature)
     std::vector<int> ids;
     // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in
     std::vector<Image> images;

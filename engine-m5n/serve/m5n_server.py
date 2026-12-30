@@ -239,7 +239,8 @@ TOK = Tok()
 
 
 # ------------------------------------------------------------------ pictures (--mmproj; 20 Dec): m5n_vis kept up, the engine's GENI
-IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows)
+IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows), or of
+                                  # another control token when the text has a literal [IMG] (prompt_ids)
 IMG_RE = re.compile("(\\d+)")   # a picture's place in the rendered prompt (private-use characters around its index)
 
 
@@ -281,6 +282,18 @@ class Pic:
         self.pix = self.rows = None   # files: the prepared pixels (--vis-on cards), the encoder's rows
 
 
+VIS_DIR_MIN = 1 << 30    # /dev/shm is used for the pictures' files when it has this much free
+VIS_DIR_KEEP = 256 << 20  # the cache of pictures gives up its oldest ones while less than this is free
+
+
+def free_bytes(d):
+    try:
+        st = os.statvfs(d)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return 0
+
+
 class Vis:
     """Pictures become rows (the SVE1 records GENI reads), kept by the hash of the picture's bytes: a conversation's next turn sends the
     same picture again without a second encode. m5n_vis, kept up, prepares the pixels and the engine encodes them (its VIS command, under
@@ -290,11 +303,17 @@ class Vis:
         self.lock = threading.Lock()
         self.cards = A.vis_on == "cards"
         self.p = {}   # "pixels" / "rows" -> m5n_vis in that mode
-        base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
-        for d in os.listdir(base):   # what a server that was killed left there
-            m = re.fullmatch(r"m5n-vis-pid(\d+)-\w+", d)
-            if m and not os.path.exists("/proc/" + m[1]):
-                shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+        bases = [d for d in (os.environ.get("M5N_VIS_DIR"), "/dev/shm", tempfile.gettempdir()) if d and os.path.isdir(d)]
+        for base in dict.fromkeys(bases):   # what a server that was killed left there
+            for d in os.listdir(base):
+                m = re.fullmatch(r"m5n-vis-pid(\d+)-\w+", d)
+                if m and not os.path.exists("/proc/" + m[1]):
+                    shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+        # A picture's rows take 10-15 MB and up to 32 are kept, so a small /dev/shm (Docker gives a container 64 MB) fills up and the
+        # writes fail with ENOSPC. M5N_VIS_DIR if given, else /dev/shm when it has VIS_DIR_MIN free, else the temporary directory.
+        base = bases[0] if os.environ.get("M5N_VIS_DIR") else next((d for d in bases if free_bytes(d) >= VIS_DIR_MIN), max(bases, key=free_bytes))
+        if base != "/dev/shm":
+            print(f"m5n_server: pictures' files in {base} (/dev/shm: {free_bytes('/dev/shm') >> 20} MiB free)", file=sys.stderr, flush=True)
         self.dir = tempfile.mkdtemp(prefix=f"m5n-vis-pid{os.getpid()}-", dir=base)
         self.cache = {}   # sha -> Pic; insertion order = age
         self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(A.tok)), "m5n_vis")
@@ -369,9 +388,9 @@ class Vis:
         pic.pix = None
         return pic.rows
 
-    def trim(self):   # the 32 used last stay (LOCK held: no request is about to read a file)
+    def trim(self):   # the 32 used last stay, fewer when the directory runs short of room (LOCK held: no request is about to read a file)
         with self.lock:
-            while len(self.cache) > 32:
+            while len(self.cache) > 32 or (len(self.cache) > 1 and free_bytes(self.dir) < VIS_DIR_KEEP):
                 pic = self.cache.pop(next(iter(self.cache)))
                 for f in (pic.pix, pic.rows):
                     try:
@@ -401,13 +420,14 @@ VIS = None
 
 def prompt_ids(text, pics):
     """The rendered prompt's token ids (how many, b"ID,ID,..."); with pictures also their bytes in prompt order and their keys (img_keys: a hash
-    of each picture's bytes, so a later turn's prefix matches without its rows)."""
+    of each picture's bytes, so a later turn's prefix matches without its rows)
+    and the token its cells are made of."""
     if not pics:
-        return TOK.csv(text, True), None, None
+        return TOK.csv(text, True), None, None, None
     if VIS is None:
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
-    n, ids, datas, keys = 0, [], [], []
+    n, ids, datas, keys, spans = 0, [], [], [], []
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
@@ -417,12 +437,28 @@ def prompt_ids(text, pics):
                     ids.append(s)
         else:
             pic = VIS.prepare(pics[int(piece)])
-            cells = [IMG_PAD] * pic.n + pic.post
-            n += len(cells)
-            ids.append(",".join(map(str, cells)).encode())
+            spans.append((len(ids), pic.n, pic.post))
+            n += pic.n + len(pic.post)
+            ids.append(None)   # its cells, once the whole text is known (below)
             datas.append(pics[int(piece)])
             keys.append(pic.sha[:16])
-    return (n, b",".join(ids)), datas, keys
+    # The cells are a run of IMG_PAD ([IMG]). When the text has that token too (a literal "[IMG]" in a message, a file or a tool's
+    # result) the engine would take it for a picture: then the cells get a control token that this prompt does not have, and GENI says
+    # which (img_pad=N). It never reaches the model: the engine gives every cell its picture's row. Otherwise nothing is sent, so
+    # ordinary pictures work with an engine built before img_pad too.
+    pad, cell = IMG_PAD, b"%d" % IMG_PAD
+    text_ids = [s for s in ids if s is not None] + [b",".join(b"%d" % t for t in post) for _, _, post in spans]
+    if any(b"," + cell + b"," in b"," + s + b"," for s in text_ids):
+        seen = set()
+        for s in text_ids:
+            seen.update(s.split(b","))
+        pad = next((i for i in sorted(CONTROL) if b"%d" % i not in seen), None)
+        if pad is None:
+            raise RuntimeError("no unused control token for the pictures' cells")
+        cell = b"%d" % pad
+    for at, count, post in spans:
+        ids[at] = b",".join([cell] * count + [b"%d" % t for t in post])
+    return (n, b",".join(ids)), datas, keys, pad
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
@@ -470,8 +506,10 @@ class Engine:
 ENGINE = None
 
 
-def gen_line(ids, mx, body, emb=None, keys=None):
+def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
     kv = [f"img_keys={','.join(keys)}"] if emb else []
+    if emb and img_pad not in (None, IMG_PAD):
+        kv.append(f"img_pad={img_pad}")
 
     def num(key, name, conv=float):
         v = body.get(key)
@@ -718,7 +756,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            (n_ids, ids), used, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
+            (n_ids, ids), used, keys, img_pad = prompt_ids(render(msgs, tools, effort_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -762,7 +800,7 @@ class H(BaseHTTPRequestHandler):
             STATE["requests"] += 1
             if used:
                 emb = VIS.embeddings(used, service)
-            ENGINE.send(gen_line(ids, mx, body, emb, keys))
+            ENGINE.send(gen_line(ids, mx, body, emb, keys, img_pad))
             sent = True
             pp = Parts()
             think, content, calls = [], [], []

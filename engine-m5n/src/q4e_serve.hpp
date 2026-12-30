@@ -88,6 +88,12 @@ public:
         (void) last, (void) k, (void) out;
         return 0;
     }
+    // Q4E_COUPLE (after 404 Engine; m5n_noise.hpp): the draft head picks with this noise from the next draft on, as the reply's own picks do (temp 0: greedy again);
+    // false: this engine's head does not know it
+    virtual bool noise(float temp, uint64_t seed) {
+        (void) temp, (void) seed;
+        return false;
+    }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
     // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
@@ -220,6 +226,7 @@ struct GenRequest {
     // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in
     std::vector<Image> images;
     std::vector<float> img_rows;
+    std::optional<uint64_t> couple;   // the reply's noise (Q4E_COUPLE, a temperature)
     std::vector<Image> with_rows(int width) const {
         std::vector<Image> v = images;
         size_t o = 0;
@@ -228,8 +235,9 @@ struct GenRequest {
     }
 };
 // GEN <max_new> [key=value ...] <ids csv>, or BGEN <slot> <max_new> ...; GENI <max_new> [key=value ...] <embeddings file> <ids
-// csv> with pictures (img_pad: the image-pad token, width: the rows' width; -1 / 0: the engine takes none). Throws
-// std::runtime_error with the reason
+// csv> with pictures (img_pad: the engine's default image-pad token, width: the rows' width; -1 / 0: the engine takes none).
+// A request may override that default with img_pad=N; the server uses an unused id when the default occurs in ordinary text.
+// Throws std::runtime_error with the reason
 GenRequest parse_gen(const std::string& line, int vocab, int img_pad = -1, int width = 0);
 
 // prompt lookup: the longest n-gram (nmax .. nmin tokens) that ends ctx and occurs earlier in it, at its latest place; up to

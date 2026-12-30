@@ -7,9 +7,10 @@
 **q4e** is an inference engine we wrote from scratch for **Qwen4-35B-A3B** (Unsloth's UD-Q4_K_XL) on two Tesla P100 16 GB,
 and since 8 Dec 2026 the engine `setup.sh` sets up for it. It serves **one conversation at a time, or several at once**: up
 to four decode together in one window, each with its own drafts (the model's MTP layer and prompt lookup), and every answer
-is the one that conversation gets alone, bit for bit. For one conversation it writes and edits code faster than
-`strata-split-2`, reads faster, and writes a little slower right after a long read (below). As a test build it also runs on
-two Quadro P5000 16 GB ([below](#two-quadro-p5000-16-gb)).
+is the one that conversation gets alone, bit for bit. Since 30 Dec 2026 it writes with the kernels of **Junk GPU Lab's
+[404 Engine](https://github.com/junkgpulab/404-engine)**, themselves made from this engine: 250 tok/s for a fresh answer and 312 for new
+code at 125 W a card, where it wrote 151 and 175 ([more, and our thanks](#the-writing-kernels-of-404-engine-30-dec-2026)). As a test
+build it also runs on two Quadro P5000 16 GB ([below](#two-quadro-p5000-16-gb)).
 
 q4e is our own engine, and it runs on **[Strata](https://github.com/Niko1221/Strata)'s server** (v0.2.9, taught Qwen4 by
 `engine-q35/serve_qwen4.py`) over Strata's engine line protocol. Thanks to that, the OpenAI and Anthropic APIs, tool calls, streaming, reasoning efforts and pictures are the same as with
@@ -21,14 +22,87 @@ q4e is our own engine, and it runs on **[Strata](https://github.com/Niko1221/Str
 - `profile.json`: up to four at once, for a chat app and a coding agent together, a few users or a few agents.
 
 `strata-split-2`'s build for Qwen4-35B-A3B stays in this repository ([docs/QWEN4-35B.md](QWEN4-35B.md),
-`setup.sh --engine split`): it writes a little faster right after a long read (129 against 133 tok/s) and at 137k (124 against 116).
+`setup.sh --engine split`).
 
-![Qwen4-35B-A3B on two Tesla P100, on q4e: 153 tok/s writing, 300 and 312 on code edits, 220 in all for four chats at once, 2,067 reading a 36k prompt at 125 W a card (2,406 with the opt-in 185 W while reading), 768k of context](q4e-1225.jpg)
+![Qwen4-35B-A3B on two Tesla P100, on q4e with the writing kernels of Junk GPU Lab's 404 Engine: 250 tok/s for a fresh answer, 312 for new code, 357 and 360 on code edits, 274 in all for four chats at once, 2,067 reading a 36k prompt at 125 W a card (2,406 with the opt-in 185 W while reading), 768k of context](q4e-1230.jpg)
+
+## The writing kernels of 404 Engine (30 Dec 2026)
+
+> 🙏 **With thanks to Junk GPU Lab.** On 28 December they published **[404 Engine](https://github.com/junkgpulab/404-engine)**
+> ([paper](https://zenodo.org/records/25764960)), a changed copy of this engine (from our commit `462854e`) with new kernels for nearly
+> everything a writing window does. On their two P100 one chat wrote code twice as fast as with the engine it came from. Their work is MIT
+> licensed, like ours, so q4e has it now. **Every file in `engine-q4e/src` and `engine-q4e/bench` that names 404 Engine in its first
+> line is theirs**, with a few lines of ours in some to make it run with the rest ([what is whose](../NOTICE.md)).
+
+What the new kernels do, in short. Junk GPU Lab's own [notes](https://github.com/junkgpulab/404-engine/blob/main/EXPERIMENTS.md) tell the
+whole story, with everything that did not work:
+
+- **Weights ahead of time.** A launch asks for the next step's weights while its own slow part still runs, so they lie in registers when
+  the input comes (`leap`, `leapflow`). Before, two thirds of a window was waiting.
+- **Joined launches.** The cards' exchange, its sum, the mixer and the start of the next step are one launch (`joint`, `mix5`, `solo`), the
+  recurrence and its output matrix another (`gdns`, `rec`), a short chat's attention a third (`att1`).
+- **Experts as one list of rows** (`moez`), bytes turned into floats in one issue slot (`i2f`), two rows a warp in the router (`routerw`).
+- **The output matrix in two rounds** (`qhead`). A 4-bit copy rules out nearly all of the 248,320 words, and only the rest get their
+  exact score. The bound covers the copy; the rounding of the half-precision sums is covered by a measured margin of 5 %, not by a proof.
+- **Code that fits.** All kernels of a layer together stay under the 128 KB of code a P100 keeps at hand.
+- **Up to 7 drafts, by tokens a millisecond** (`Q4E_DRAFT_RATE=1`): a draft is taken when the chance that it stands pays for its row.
+- **One noise for the model, its drafts and the sampler** (`couple`, `Q4E_COUPLE=1`), so that more drafts of a sampled reply stand.
+
+404 Engine serves one chat of up to 64k tokens, without pictures. **What we did around it:** here the kernels run with everything this
+engine does, 768k of context with the K/V rows in the host's RAM, several chats at once, pictures, parked conversations, sampled replies
+and the abliterated weights. Parked conversations now share their memory, so agents that take turns wait less
+([below](#shared-pieces-30-dec-2026)), and with `Q4E_NUMA=1` each card's host memory lies strictly on its own processor's side
+([Two-socket boards](#two-socket-boards)).
+
+Through Strata's server with the two configs `setup.sh` writes, pictures on, 125 W a card, temperature 0 unless it says otherwise, tok/s.
+"Before" is the build of 23 December with the same prompts in the same night:
+
+| One conversation | before | **one-chat config** | **four-chat config** |
+|---|---:|---:|---:|
+| Fresh answers (12 of 300 tokens) | 151 | **250** | **251** |
+| New programs (3 of 1,500 tokens) | 175 | **312** | |
+| Code edits (Py / Md) | 294 / 311 | **356 / 360** | **357 / 360** |
+| Writing right after a 38.8k read | 135 | **213** | **209** |
+| Sampled replies, temperature 0.7 (prose / code / an edit) | 122 / 153 / 132 ¹ | **209 / 271 / 291** | |
+| Reading 38.8k tokens | 2,013 | 2,032 | 1,912 |
+
+¹ With three slots.
+
+| Several at once, all together | before (8 Dec) | **four-chat config** |
+|---|---:|---:|
+| 2 / 4 fresh answers | 170 / 220 | **243 / 274** |
+| 2 / 4 code edits | 249 / 285 | **326 / 333** |
+
+Two chats at once write about as much together as one writes alone: a window that holds rows of several chats still runs the older
+kernels for the recurrence, the attention, PLE and the draft layer's head.
+
+| Replies after a conversation of | before | **one chat** | **three slots** (53,248 + 8,192) |
+|---|---:|---:|---:|
+| 9k tokens | 148 / 139 | **239 / 224** | 223 / 205 |
+| 39k | 146 / 138 | **235 / 225** | 204 / 196 |
+| 72k | 145 / 134 | **234 / 220** | 207 / 189 |
+| 122k | 140 / 123 | **220 / 201** | 199 / 183 |
+| 157k (read at 1,930) | | **174-194** | |
+| 249k (read at 1,840) | | **198-211** | |
+
+- **The same answers.** All 20 greedy test replies are the ones the build before gave, to the last character; so are 17 of 17 at depth and
+  15 of 15 on the abliterated weights, and every chat beside others gets the text it gets alone. A sampled reply with a given `seed` is
+  another one than before, because the noise is drawn in a new way (the distribution is the same).
+- **Beside 404 Engine's own numbers**, at their settings (175 W a card, 64k of context): the middle of 80 HumanEval tasks 390 tok/s (they
+  give 398-403), new code 338 (341-380), prose 267 (234-268), edits 380 / 384 (391-394). At 125 W the same 80 tasks run at 365.
+- **Only for two P100 with UD-Q4_K_XL**, Unsloth's or the abliterated one: that is what we could check. `setup.sh` keeps the settings
+  from before, 2 drafts and none of the new switches, for every other card and for UD-Q3_K_XL and UD-Q5_K_XL.
+- **An older config stays as it was.** One that `setup.sh` wrote before today has none of the switches and runs the kernels it ran. Run
+  `setup.sh` again for the new ones, or copy from `profile/qwen4-35b-q4e-768k.template.json` (one chat: `...-one.template.json`) the three
+  switches, `--spec 7`, `--lookup 7` and `Q4E_KV_KEEP_TIER_MIB`.
+- **Back to the kernels from before:** take `Q4E_ON`, `Q4E_COUPLE` and `Q4E_DRAFT_RATE` out of the config's `env` and write
+  `"--spec", "2", "--lookup", "15"` in its `args`.
 
 ## Numbers (8 Dec 2026, 125 W a card)
 
-**Since then** the read has become faster: 36k tokens at **2,067 tok/s** with one chat and 1,917 with the four-chat config
-([23 Dec](#a-faster-product-for-reading-23-dec-2026)). The tables here are 8 December's, q4e and `strata-split-2` side by side.
+**Since then** the read has become faster, 36k tokens at **2,067 tok/s** with one chat and 1,917 with the four-chat config
+([23 Dec](#a-faster-product-for-reading-23-dec-2026)), and the writing much faster
+([30 Dec](#the-writing-kernels-of-404-engine-30-dec-2026)). The tables here are 8 December's, q4e and `strata-split-2` side by side.
 
 Through Strata's server, the 768k configs `setup.sh` writes, temperature 0, started under `numactl --interleave=all` (see
 [Two-socket boards](#two-socket-boards)), with Qwen's [MTP update of 7 Dec](#the-mtp-update-of-7-dec); q4e the means of two
@@ -194,11 +268,15 @@ either layer; only how many drafts stand changes.
     as one token a window, so a seeded reply is the same with drafts or without. Before, only greedy conversations drafted in
     the slots.
 - **Slots.** Slot 0 holds up to 786,432 positions (its K/V in two tiers: every position in host memory, a cache of blocks on
-  the cards). The extra slots hold their K/V on the cards, each its own size (`Q4E_SLOT_CTX`, a list since 10 Dec 2026: on
-  16 GB cards the four-chat config has one of 32,768 positions and two of 8,192). A prompt is read in slot 0 by the chunked
-  read; the conversation there moves to a free slot first: the smallest that holds it with 2,048 positions to spare
-  (`Q4E_SLOT_SPARE`), so the large one stays free for a long conversation. When slot 0's conversation is too long to move,
-  the new prompt is read in a free slot by the windows instead (slower, but the others keep writing).
+  the cards). The extra slots hold their K/V on the cards when each fits beside slot 0's least cache; when it does not, an
+  extra slot is host-tiered like slot 0 (`Q4E_SLOT_TIER=auto`, default): its K/V stays in mapped host memory with its own cache
+  of blocks on the cards, and if its card copy of the indexer's pooled keys is what does not fit, those move to mapped host
+  memory too (`host` forces host tiers, `card` keeps the old card-resident plan and drops slots that do not fit). The engine
+  logs each slot (`slot s: N positions, host/card K/V (cache M)`). The extra slots keep their own size (`Q4E_SLOT_CTX`, a
+  list since 10 Dec 2026: on 16 GB cards the four-chat config has one of 32,768 positions and two of 8,192). A prompt is read
+  in slot 0 by the chunked read; the conversation there moves to a free slot first: the smallest that holds it with 2,048
+  positions to spare (`Q4E_SLOT_SPARE`), so the large one stays free for a long conversation. When slot 0's conversation is
+  too long to move, the new prompt is read in a free slot by the windows instead (slower, but the others keep writing).
 - **A slot that fills** (since 10 Dec 2026; before, its reply ended there with `length`, an agent's step cut short): its
   conversation goes on in slot 0 when slot 0 is free; or, when slot 0's conversation fits the full slot with room to spare,
   the two change places (the full one is parked and brought back into slot 0, slot 0's moves over); else it is held, writing
@@ -249,6 +327,17 @@ either layer; only how many drafts stand changes.
 - **Long contexts:** every position's K/V in pinned host memory past what the cards hold, the cards keeping a cache of
   blocks (a clock evicts them), the chunked read streaming K/V in segments, checkpoints of the recurrent state every 65,536
   positions of a read.
+- **Host-tiered extra slots** (20 Dec 2026): `Q4E_SLOT_TIER=auto` gives an extra slot its own host K/V, block table and
+  card cache when the card-resident slot does not fit beside slot 0's least cache; slot 0 and the extra slots share the cards'
+  remaining cache room. The multi-window claim, fill and copy kernels (`k_kv_claim_mt`, `k_kv_fill_mt`, `k_kv_copy_mt`) work
+  on each layout entry's slot; an extra slot's MTP layer reads its own tier too, and the MTP pair one position past a slot's
+  context has its own K/V row, block table and rotary entry (fixing a write past those arrays when a window ends on a slot's
+  last position). Tests: 393,216 positions load both slots (`slot 0` cache 20,496, extra slot host K/V cache 4,108 at the
+  one-chat reserve; 3,000 generated tokens identical); with slot 0's cache forced to 5,200 and the extra slot at 6,676, both
+  caches overflow and 7,000 tokens match. The active `--batch 2 Q4E_SLOT_CTX=786432` loads slot 0 (cache 32,368) and the
+  extra slot (host K/V, its pooled keys in host memory, cache 15,980); 16,500 tokens each stay identical across the extra cache
+  boundary. A forced-host 8,192 slot fills and swaps with slot 0 through park and unpark (8,400 tokens identical); 32,768 and
+  8,192 card-resident slots remain unchanged.
 
 ## Build and run
 
@@ -265,20 +354,28 @@ bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # or one
 - `--models /data/qwen4-35b/models` shares the model files with a `strata-split-2` setup.
 - `setup.sh` writes `profile.json` from `profile/qwen4-35b-q4e-768k.template.json` (and `profile-one.json`,
   below): 786,432 positions, `--batch 4` with extra slots of 32,768, 8,192 and 8,192 positions (since 10 Dec 2026; 8,192
-  each before), the MTP drafter (`--mtp nextn`, its layer is in the GGUF), prompt lookup up to 15 tokens.
+  each before), the MTP drafter (`--mtp nextn`, its layer is in the GGUF) and prompt lookup, up to 7 drafts each since 30 Dec 2026.
 - For larger extra slots, give up some of slot 0's cache on the cards: `Q4E_SLOT_CTX` (one size, or a list from slot 1 on;
-  the engine says at load how many slots fit, and drops the last ones if they do not).
+  the engine says at load how many slots fit, and drops the last ones if they do not). With `Q4E_SLOT_TIER=auto` a slot that
+  does not fit beside slot 0's least cache is host-tiered instead: 393,216-position slots load both slots in host K/V
+  (caches of 20,496 and 4,108 positions), and the active profile's 786,432 (`--batch 2`) loads both slots in host K/V (caches
+  of 32,368 and 15,980; the extra slot's pooled indexer keys in host memory), 26 MB free on the cards when serving (raise
+  `Q4E_KV_KEEP_TIER_MIB` a little for more room with a smaller cache).
 
 ### One chat or four
 
 `setup.sh --model qwen4_35b` writes two configs. `profile.json` serves four conversations at once; `profile-one.json`
 (`profile/qwen4-35b-q4e-768k-one.template.json`, `fill_profile.py --one-chat`) serves one at a time (others wait their turn):
 no extra slots, and the memory they took goes to the read's buffers, so prompts are read in chunks of 4,096 instead of 2,048
-(`Q4E_PF_CHUNK=4096`, `Q4E_KV_KEEP_TIER_MIB=1870`: slot 0's cache on the cards stays at ~46k positions, 0.19 GB left).
+(`Q4E_PF_CHUNK=4096`, `Q4E_KV_KEEP_TIER_MIB=1500`: a cache of ~85k positions on the cards, 0.34 GB free when serving). For one chat that
+is a long conversation it also writes a little faster ([the depth table](#the-writing-kernels-of-404-engine-30-dec-2026)).
 
 ```bash
 bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json
 ```
+
+On 30 Dec the two configs write the same (250 / 251 tok/s fresh, 357 / 360 on edits, 213 / 209 right after a 38.8k read) and read 38.8k
+tokens at 2,032 and 1,912.
 
 Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,889** against 1,776 / 1,772 with four slots
 (+6 %); fresh writing 155.7 / 155.7 against 155.7 / 155.7, edits 300.0 / 312.2 and 299.5 / 312.0 against 300.2 / 312.5 and
@@ -415,12 +512,15 @@ unchanged. Its prompt path multiplied f16 tiles, which GP104 is the wrong card f
 `build-p5000/` and gives that path f32 products (`k_gemm32`, `engine-q4e/src/q4e_pf.cuh`):
 
 - **f32 weights and products.** Each 32-value weight run is decoded to f32 (Q8_0, Q4_K, Q5_K, Q6_K, and IQ3_S/IQ4_XS
-  through the P100's f16 units, widened exactly), the f16 activations are staged to f32 once a tile, and the sums are f32
-  FMAs. The products are the P100's at rounding level, not bit for bit: the P100 rounds each product and its f16 sums, the
-  f32 path rounds the product and the sums in f32.
-- **Tiles.** A dense block is 128 weight rows by 32 tokens: 43.5 KB of shared memory, two blocks an SM. The experts' tile
-  is 128 rows by 32 slots; `Q4E_PF_MBT=64` keeps its 64 x 64 tile (34.8 KB), and `Q4E_PF_MBT=16` would need 69 KB, so the
-  sm_61 build clamps it to 32 and says so.
+  directly from their grids by byte permutes, bit-identical to the f32 reference decode), the f16 activations are staged to
+  f32 once a tile, and the sums are f32 FMAs. The products are the P100's at rounding level, not bit for bit: the P100
+  rounds each product and its f16 sums, the f32 path rounds the product and the sums in f32.
+- **Tiles.** A dense block is 128 weight rows by 32 tokens: 43.5 KB of shared memory, two blocks an SM. On sm_61 the f32
+  tiles run 256 threads a block: dense, hyper-connection up and expert down `256,32,4,4`; expert gate|up `256,16,8,2` up
+  to chunks of 768 slots and `128,16,8,4` above (the sums match the 128-thread shapes). Token-group skipping is on by
+  default for the 256-thread tiles (`Q4E_PF_TSKIP=0` turns it off); the k-start of the run loop follows the row block so
+  the sums match the 128-thread shapes. `Q4E_PF_MBT=64` keeps its 64 x 64 tile (34.8 KB), and `Q4E_PF_MBT=16` would need
+  69 KB, so the sm_61 build clamps it to 32 and says so.
 - **Everything else is the P100's.** The graphs, the two-card split and exchange, the chunked reader and the windows are
   the same kernels and the same bits as the P100 build; the P100 build itself is unchanged.
 
@@ -438,7 +538,10 @@ a 64 x 64 red square came back as "Red" with the encoder on the CPU.
 The build is sm_61 only: it does not run on P100 (sm_60) cards, and the P100 build does not run on P5000s. `CUDA=` needs a
 CUDA 12.x toolkit (12.0 cannot compile q4e's host code with the profiles' compiler; `scripts/toolchain.sh` picks g++-12,
 13 or 14 to match). `profile/fill_profile.py --p5000` keeps the q4e profile's arguments and env: q4e's sm_61 path is chosen
-at compile time, and the main engine's `FNX_P5000_*` switches and `--lookup 3` do not apply here.
+at compile time, and the main engine's `FNX_P5000_*` switches and `--lookup 3` do not apply here. The opt-in
+`Q4E_PF_DP4A` value is written by `profile/fill_profile.py --engine q4e --p5000 --q4e-pf-dp4a {0,1,2}` (or
+`setup.sh ... --p5000 --q4e-pf-dp4a {0,1,2}`), default 0. The P5000 DP4A code is behind `Q4E_P5000` (set by
+`build.sh --p5000`; defaults 0).
 
 A card that drives a display has about 0.9 GB less free. The 768k profile's 20,480-position cache then does not fit beside the
 template's 1500 MiB keep tier, and the engine refuses to start (the cache would fall below the floor its windows need).
@@ -458,7 +561,29 @@ prompts of 26 to 3,000 tokens ran at 72-84), **696 tok/s** reading 38,862 tokens
 with 512-token chunks. The P100 does 145 fresh and 1,497 reading the same 38,862. 4096-token chunks are the fastest
 mdh-technics measured (2048: 643 tok/s), and the `MBT=32` expert tile beats `MBT=64` on this read (696 against 640). The
 f16 comparison build shows why the f32 path is needed: the same 3,000-token prompt takes 85.0 s there, against 4.13 s
-with `k_gemm32`.
+with `k_gemm32`. After the 21 Dec f32 tile changes (`256,32,4,4` dense/hc-up/down, `256,16,8,2` gate|up to 768 slots,
+token-group skip on for the 256-thread tiles, row-aligned k-starts): `q4e` `pf_bench read --len 8192 --chunk 4096`
+**859.2 tok/s** against 720.0 before (+19.3 %); `bench --chunk 2048` 991 tok/s for 40 layers against 806. The layer
+checks are unchanged: `val2` bit-identical for Q4_K, Q5_K, Q6_K, Q6_KX, IQ3_S and IQ4_XS; `pf_bench bench` rel within
+5e-5-3.5e-4; KL against the f16 reference median 1.3e-3, max 5.9e-3, argmax the same on 4 of 4, greedy 16 tokens the
+same in 4 of 4 prompts (the full 38,862-token read was not re-run on the P5000s).
+
+**Opt-in DP4A prompt products (`Q4E_PF_DP4A=1`, off).** The sm_61 build has an optional lossy DP4A path for the 32-token
+prompt tiles (`k_gemm32_dp4a`, `engine-q4e/src/q4e_pf.cuh`, under `Q4E_P5000`; the default f32 path is untouched). The
+activations are quantized once per 32 values to int8 with an f32 scale and sum (`q8_1`), the weights are decoded to packed
+int8 words in shared memory with their per-16 scales (and Q4_K/Q5_K offsets), and each 16-value half is accumulated in int32
+with `__dp4a` and folded in f32; Q8_0, Q4_K, Q5_K, Q6_K/Q6_KX, IQ3_S and IQ4_XS are handled, and all 20 DP4A kernels are
+`STACK:0`. `Q4E_PF_DP4A=1` covers Dense8, HcUp, MoeGU and MoeDown; `=2` leaves Dense8 and HcUp on f32 and applies DP4A
+to the experts only. With exact-q8 activations every production 32-slot shape and type agrees with the f32 path to
+max rel 1.9e-6 (MoeGU Q4_K/IQ4_XS/Q6_KX bit-identical); with random activations a product's relative error is
+3.1e-3-4.2e-3. On the P5000s: `pf_bench read --len 8192 --chunk 4096` **1184.6 tok/s** with `=1` against 865.2 f32
+(+36.9 %), and **951.2** with `=2`; `bench --chunk 2048` 40 layers **1457 tok/s** against 1033 (+41 %), router top-8
+0 of 16384 picks different. The loss is real: `pf_bench bench` layer relative errors rise from 2e-4-3.6e-4 to
+0.8-1.3 %; on the four short `pf_bench kl` prompts against the windows, `=1` gives KL median 2.70e-2 / max 7.34e-2
+(against 1.29e-3 / 5.86e-3 for f32), argmax the same in 4 of 4, greedy 16 tokens the same in 2 of 4; `=2` gives
+median 2.24e-2 / max 5.25e-2, greedy 16 tokens the same in 4 of 4. On the 9 prompts of 26 to 3,000 tokens, `=1` gives
+16 of 16 greedy tokens identical to the f32 chunk path in all 9 (the 26-token prompt uses the windows in both builds;
+the 8 chunk prompts match 16/16). Both values are off by default; the exact f32 path stays the default.
 
 **Correctness.** The chunk path against the windows on the same inputs, layer by layer: every dense and expert product
 agrees to `rel` 5e-5-3.5e-4, and the router's top-8 is the same 4,096 of 4,096. End to end on the 9 prompts (26 to 3,000
@@ -474,6 +599,10 @@ the P100's kernels and bits.
 | Variable | Default (profile) | What |
 |---|---|---|
 | `--batch N` | 4 | conversations at once (1: one at a time) |
+| `--spec N`, `--lookup N` | 7, 7 (before 30 Dec: 2, 15) | the most drafts a window from the MTP layer and from the conversation's own text. 404 Engine's kernels are made for windows of up to 8 rows |
+| `Q4E_ON=name,name@a-b` | [the list](#the-writing-kernels-of-404-engine-30-dec-2026) | turns kernels on, `@a-b` for windows of a to b rows only. The configs name 404 Engine's writing kernels here; without the variable the engine runs its own from before |
+| `Q4E_DRAFT_RATE` | 0 (1) | (30 Dec, 404 Engine) 1: one chat takes as many drafts as pay by tokens a millisecond, up to `--spec`; `Q4E_DRAFT_MIN_P` is not used then |
+| `Q4E_COUPLE` | 0 (1) | (30 Dec, 404 Engine; with `couple` in `Q4E_ON`) 1: a sampled reply draws with a noise that the draft layer knows too, so more drafts stand. The distribution is the same, a `seed`'s reply is another one than with 0 |
 | `--conversation-cache-mib M` | unset (4000 a card) | q4e's conversation cache is the park pool: M above 0 sets its budget a card (the templates pass 0, "leave it alone"; `Q4E_PARK_MIB=0` is how parking is turned off). `Q4E_PARK_MIB` wins when both are set, said once; the INFO line prints the budget in force |
 | `Q4E_SLOT_CTX` | 16384 (32768,8192) | positions of each extra slot: one size for all, or a list from slot 1 on (the last for the rest), each a multiple of 256 |
 | `Q4E_SLOT_SPARE` | 2048 | positions a conversation moving out of slot 0 (or a prompt read in an extra slot) should find free beyond its own; the smallest such slot is taken |
@@ -482,13 +611,17 @@ the P100's kernels and bits.
 | `Q4E_READ_TURN_MS` | 500 | how long they take each time (0: the read runs alone, as before 12 Dec) |
 | `Q4E_READ_PARK` | 1 | 0: a prompt for an extra slot (slot 0's conversation too long to move) is always read by the windows, as before 10 Dec, never through slot 0's chunks |
 | `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
-| `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
-| `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
-| `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
-| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping |
+| `Q4E_SLOT_TIER` | auto | extra slots' K/V: `auto` keeps a slot on the cards when it fits beside slot 0's least cache, else host-tiers it (and moves the slot's pooled keys to host memory if needed); `host`/`1`/`on` forces host tiers; `card`/`0`/`off` keeps the old card-resident plan and drops slots that do not fit |
+| `Q4E_KV_KEEP_TIER_MIB` | 2000 (four chats 1400, one chat 1500) | card memory left beside K/V with two tiers (slot 0's cache and host-tiered extra slots' caches) |
+| `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller (a host-tiered extra slot keeps at least 4 × `KV_MISS` positions, or its context if smaller) |
+| `Q4E_PARK_MIB` | 4000 | host memory a card for parked conversations (0: none; ~15 KB a token a card, shared by the forms of one conversation since [30 Dec](#shared-pieces-30-dec-2026)). Full: a parked conversation's older forms go first, then the oldest |
+| `Q4E_PARK_CHECK` | 0 | (30 Dec, a test) 1: every parked piece is summed when it is parked and when it comes back; differences are counted in the log |
+| `Q4E_PARK_THREADS` | 8, or half the machine's | (30 Dec) threads a card for the copies in RAM |
+| `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path. For a machine short of RAM. On our cards (29 Dec 2026) parking a 27k-token conversation (435 MB a card) takes 1.4 s where the pool's memory is used for the first time and 0.14-0.17 s after that; page-locked 0.12 s |
+| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping, a row at a time without read-ahead, all rows of a window or a chunk asked for at once (30 Dec: a Q8_0 table of 21.8 GB on a SATA SSD, 48 GB of RAM: new text 39-89 -> 169-293 tok/s, a first read of 38.8k tokens ~390 -> ~1,410) |
 | `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
-| `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
+| `Q4E_PARK_PROMPT_MAX` | no limit (32768 before 30 Dec) | prompts of up to this many positions are parked as read |
 | `Q4E_PARK_READ_CKPT` | 1 | (23 Dec) 0: a longer prompt slot 0 loses between its read and its first token is parked whole, as before, and read again whole ([below](#parked-conversations)) |
 | `Q4E_PICK_TOP` | 1 | (22 Dec) 0: a sampled or biased pick reads its whole row of logits on the host, as before, instead of the cards' candidates ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)); the same tokens |
 | `Q4E_FIX_DRAFTS` | 1 | (22 Dec) 0: after a sampled token other than the row's greedy one the MTP layer's pair is not read again with it, as before; the same tokens |
@@ -506,6 +639,8 @@ the P100's kernels and bits.
 | `CUDA_MODULE_LOADING` | `EAGER` | q4e sets `EAGER` unless the environment says otherwise: every kernel's code (~40 MB a card) is on the cards before the K/V cache takes what is left, not loaded during the first prompt read |
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
+| `Q4E_PF_DP4A` | 0 (off) | 1: the sm_61 build's 32-token prompt products (Dense8, HcUp, MoeGU, MoeDown) on int8 activations (q8 per 32) and native DP4A, **lossy** against the f32 path; 2: only MoeGU/MoeDown, Dense8/HcUp stay f32. Read 8192 in 4096-chunks: 865 → 1185 tok/s (`=1`) or 951 (`=2`); `=1` gives KL median 2.7e-2 against the windows on four short prompts, `=2` 2.2e-2; 16 greedy tokens identical to f32 chunks on all 9 long/short test prompts (`=1`). Only the sm_61 build has it |
+| `Q4E_PF_XHALF` | 0 (off) | for cards on a narrow link (x4, x8, Gen2), with `Q4E_PF_HCSPLIT`: the read's exchanges in f16. 1: the partial sums (3/4 of the bytes over the link); 2: the mixed rows too (half of them), the faster one. **Not the same bits** ([below](#cards-on-a-narrow-link-the-reads-exchange-in-f16-30-dec-2026)) |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |
 | `Q4E_XCHG=host` | P2P (checked) | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM). Since 11 Dec (#49) the chunked read's copies between the cards take the host path too, and since 13 Dec the MTP layer stays folded into the window there too (the fold's argmax rows go through mapped host memory): the same bits. `Q4E_XCHG=p2p`: card to card even where the check finds it slower than host memory |
 | `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
@@ -519,7 +654,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | Variable | Without it | Both configs | What |
 |---|---|---|---|
 | `Q4E_PF_HCSPLIT=1` | 0 (off) | 1 | the read's hyper-connection mixers: each card over its own half of a chunk's rows (the 36k read +9 %) |
-| `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
+| `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %). On P5000's f32 256-thread tiles on by default (`Q4E_PF_TSKIP=0` turns it off) |
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
 | `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
@@ -548,7 +683,8 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 `k_pf_qsa2` 4.78 µs a token). The thread layout follows `k_qsa_attend_c` in JahadTK's
 [Project Neo](https://github.com/JahadTK/Project-Neo) (`attnc.cu`, MIT).
 `Q4E_NUMA=1` puts each card's host memory (the K/V tier, the raw keys, the parked conversations) on the card's own NUMA node,
-an alternative to `run.sh`'s `numactl --interleave=all` (the same speed on our board).
+an alternative to `run.sh`'s `numactl --interleave=all` (the same speed on our board). Since 30 Dec strictly so, when the node's free and
+cached memory hold it ([why](#two-socket-boards)); `Q4E_NUMA_STRICT=0`: as before.
 
 `Q4E_MTP_BLOB=file` reads the MTP layer's bytes (`blk.40.*`, one run of the first shard) from that file instead of the GGUF: a
 way to try Qwen's MTP update of 7 Dec on a first shard of the release before it without rewriting it (`setup.sh` updates the
@@ -599,6 +735,11 @@ on one node only, the engine's host memory (K/V tier, token tables, parked conve
 that node while the other stayed free; the kernel then evicted the page cache and swapped, and writing scattered by up to
 20 % from run to run. `run.sh` therefore starts the server under `numactl --interleave=all` when the machine has more than
 one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install it with `apt install numactl`.
+
+`Q4E_NUMA=1` is the other way, and it had a trap: a node full of page cache (another model's file, read a minute ago) counts as full to
+Linux, which then took the other node's memory for a part of a card's K/V rows, another part after every load, and writing was up to a
+quarter slower for as long as the engine ran. Since 30 Dec the memory is bound to the card's node, the cache gives way, and the log says
+how much of it lies there (`card 0: 23.8 GB of host memory ..., 100 % of it on its own node (0)`).
 
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
@@ -688,7 +829,51 @@ same exact read: mean KL 0.046, before 0.082. Chunks of 2048 and 4096 give the s
 Writing runs the same code as before. The 12 fresh test replies average 153.0 tok/s (before 155.6): some are worded differently after
 the new read, and one that wrote at 184 is now another text at 163. Sampled replies went from 140.4 to 143.6.
 
+### Cards on a narrow link: the read's exchange in f16 (30 Dec 2026)
+
+Reading, the cards trade rows twice a layer: with `Q4E_PF_HCSPLIT=1` half a chunk's partial sums and half its mixed rows each
+time, in f32. That is 16 KB a token and layer each way, 0.65 MB a token over the 40 layers: 20 GB for a 31k prompt. Two x16 links
+carry it beside the work. On a board where one card has x4 (3 GB/s), card 0 waits for it 30 % of that read (6.0 of 20.6 s,
+`Q4E_PF_TIMING=1`, "combine (waits)").
+
+`Q4E_PF_XHALF=2` (opt-in) sends f16 instead:
+
+- **The partial sums** are rounded on the card that made them, held inside f16's range, and added in f32 to the receiver's own
+  part, which stays exact.
+- **The mixed rows** cross as the f16 copy the mixer makes anyway. Both cards then go on from that copy made f32 again, their own
+  rows too, so that they route and select alike.
+- No extra memory: a card's place for the other card's rows is free while they cross. `=1` sends only the partial sums in f16.
+- Short chunks (under 128 tokens), the layers up to the last PLE layer, the residual at a chunk's end and QSA's lists cross as before.
+
+Measured on two P100 (PCIe 3.0, one x16, one x4 behind the chipset; P2P works; 200 W; i7-6700K, 48 GB of RAM), UD-Q4_K_XL, chunks of 4096, one
+binary, tok/s:
+
+| Prompt | without | `Q4E_PF_XHALF=2` | |
+|---|---:|---:|---:|
+| 30,832 tokens, the first long read after loading | 1,475-1,477 | **1,844-1,849** | +25 % |
+| 30,607 tokens | 1,484-1,489 | **1,858-1,864** | +25 % |
+| 26,801 tokens | 1,489-1,496 | **1,870-1,871** | +25 % |
+| 113,595 tokens | 1,446 | **1,813** | +25 % |
+| 24 texts of 3k-9k tokens, standalone, everything on the cards | 1,638 | **2,049** | +25 % |
+
+The first four rows through the server, three slots (262k + 2 x 128k), `Q4E_TABLES_PIN=1`, a fresh engine each, off on on off. `=1` gives less: +3 % on the 24 texts, +10 % on
+the 30k reads.
+
+**Not the same bits**, but as near to the exact read in windows (`Q4E_PF=0`) as the read without it:
+
+| against the exact read | without | `Q4E_PF_XHALF=2` |
+|---|---:|---:|
+| 64 pieces of 700 tokens, first-token KL: median / mean | 0.0017 / 0.0114 | 0.0013 / 0.0094 |
+| the same most likely token | 62 of 64 | 61 of 64 |
+| 12 texts of 3k-9k tokens (docs, Go, Python, Svelte): median / mean | 0.0025 / 0.0041 | 0.0024 / 0.0043 |
+| 40 codes hidden in a 113.6k document, found (greedy, no thinking) | 33 | 35 |
+
+Off, the logits of 24 texts are `main`'s to the bit. On two x16 links it has not been measured; there the read hardly waits, so expect little.
+
 ## Parked conversations
+
+> **Since 30 Dec 2026** the pool is made of pieces that the forms of one conversation share ([below](#shared-pieces-30-dec-2026)). What
+> this section says about gaps, compacting and the 32,768 positions describes the pool before it; the budget and its limits are the same.
 
 A conversation the engine is not reading now goes to host memory instead of being read again. Before a prompt read writes
 over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
@@ -715,14 +900,32 @@ Three things the knobs do not say:
 - **The pool can push PLE's table into swap** (ggppdk, [#82](https://github.com/Megla123/Scream-P100/issues/82)). The table
   is ~11 GB of ordinary memory unless `Q4E_TABLES_PIN=1`, and a prompt reads random rows of it for every token. On two P100
   with 93 GiB of RAM, `--conversation-cache-mib 8192` (16 GiB page-locked) left 5.8 GB of the table in swap: a 54,051-token
-  prompt read at 1,445 tok/s, against 1,719 with 4096 and nothing swapped. Writing looked normal, and nothing was logged. To
-  check, look at `VmSwap` in `/proc/<pid>/status` of the running `q4e`. If it is more than a few hundred MB, make the pool
+  prompt read at 1,445 tok/s, against 1,719 with 4096 and nothing swapped. Writing looked normal, and nothing was logged.
+  With the writing kernels of 30 Dec a token is so short that the swap shows there too: on our server (99 GiB of RAM) the kernel had put about a gigabyte of the
+  engine into swap while the weights were read, and fresh answers came at 232 tok/s, with the table page-locked at 249. To check, look at `VmSwap` in `/proc/<pid>/status` of the running `q4e`. If it is more than a few hundred MB, make the pool
   smaller, or set `Q4E_TABLES_PIN=1` if the RAM holds both.
 - **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
   entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
   tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them
   the oldest still goes first). The pool's size is the main lever: a conversation that must not be thrown out has to
   stay within reach of one of the cards' slots.
+
+### A shared prefix kept parked (`pin=`, stein3's #54)
+
+Many short questions on one long document: the document's tokens are the same start of every prompt, but a parked conversation
+helps only a prompt that starts with all of it, its first question and answer too. A request may therefore name the shared part.
+Through Strata's server it is `"strata_prefix": {"messages": 1}` (the first message is the prefix), on the engine's own line `pin=N`
+(the first N tokens).
+
+- **What the engine does:** the read that passes the prefix's end stops a chunk there and takes a checkpoint, and the prefix is parked
+  as an entry of its own. Every later question on it reads only its own tokens, whatever used the slot in between.
+  On our cards (29 Dec 2026, 125 W) a question on a 27,144-token document takes 13.7 s the first time and 0.7 s after that, with another
+  conversation of the same size read in between each time.
+- **One prefix is kept.** Its entry is not thrown out and not swapped; a `pin=` with another prefix moves the keep there. The
+  conversations that start from it go out by age like any other.
+- **The pool has to hold it:** ~16 KB a token a card. In a pool with room for little more than the prefix, the other conversations are
+  not parked (the log says so) and are read again.
+- **Requests without it** are parked and read as before.
 
 ### Swapped, not thrown out (17 Dec 2026)
 
@@ -749,6 +952,28 @@ server's log that was 420 prompts of up to 368k tokens read again whole: 9.7 hou
 | 6000 MiB, now | 133,018 | 152.1 s | the same, 16 of 16 |
 | 1200 MiB, before | 362,964 | 259.2 s | |
 | 1200 MiB, now (10 swaps) | **145,585** | **148.3 s** | the same in every call that kept as much |
+
+### Shared pieces (30 Dec 2026)
+
+A parked conversation used to be one run of bytes, written whole each time. Now it is a list of pieces of 512 positions
+(`src/q4e_park.hpp`), and versions of one conversation share the pieces they have in common:
+
+- **A conversation that goes on** writes only its new rows: 3-5 ms, where the whole of it took 40-400.
+- **Coming back**, the pieces go straight into the cards' cache, neighbours in one copy: 8k tokens in 14 ms (24 before), 24k in 38 (74),
+  41k in 67 (143). The first park of 55k tokens takes 72 ms (156): the copies in RAM run beside those on the cards.
+- **A prompt of any length is parked as it was read** (`Q4E_PARK_PROMPT_MAX` has no limit any more), because it shares its pieces with the
+  conversation that grows from it. When the pool is full, older forms of a conversation still go first, then the oldest conversation.
+- `Q4E_PARK_CHECK=1` sums every piece as it is parked and again as it comes back, and says so in the log: 44 checks in our tests, no byte
+  different. `Q4E_PARK_THREADS` is the number of threads for the copies in RAM.
+
+Three agents with conversations of 55k, 66k and 76k tokens that take turns, 15 steps of ~1,000 new tokens read and 600 written, 125 W:
+
+| Seconds a step | before | **now** |
+|---|---:|---:|
+| The middle step | 6.85 | **3.93** |
+| of it reading | 1.01 | 1.00 |
+| of it writing | 4.40 | **2.77** |
+| of it changing the conversation, and the rest | 1.85 | **0.21** |
 
 ## Pictures
 
@@ -807,6 +1032,11 @@ exercises with unit tests, two rounds, temperature 0.2.
 | llama.cpp b12974, MTP | 53.0 | 6.4 | 912 | 20/24 |
 | Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
 | **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
+
+**404 Engine's writing kernels** (30 Dec 2026): `Q4E_ON=joint,kdense,khead,leap,moetg,rt1`. `joint`'s 56 blocks wait for each other and GP102 has
+30 SMs, so this build puts two of them on an SM (`__launch_bounds__(608, 2)`, 48 registers a thread). Inside the engine, 300 tokens, the same bits:
+story 135.5 → 153.7 tokens/s, Italian 123.0 → 138.7, code 159.0 → 185.2. `gdns` is slower with two blocks an SM and stays off.
+Outside the `#ifdef` this adds one condition on the number of SMs, which 56 SMs always pass; the P100's kernels are the ones from before.
 
 Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
@@ -992,6 +1222,11 @@ above and `Q4E_CKP_EVERY=4096`), through Strata's server, one binary:
 Standalone, a 15.4k read took 19.48 -> 18.0 s and a 62k read 80.7 -> 71.9 s. Writing is unchanged. On the P100 an f16 cuBLAS
 GEMM read only 3.5 % faster at a KL of 0.063, so the P100 build has no such switch.
 
+**Two Tesla P40 (sm_61)**, measured by spamferkel on 27 Dec 2026 (200 W a card, UD-Q4_K_XL, four slots, 384k), the same sources
+with and without `CUBLAS=1`: reading 1,153 -> 1,223 tok/s at 39k tokens and 1,119 -> 1,185 at 140k (+6 %; +2.7 % on the first read
+after a load), 155 MB more a card, writing unchanged. Not the same bits: one 15k-token read gave a different answer from about the
+24th token on.
+
 ## Limits
 
 - With the four-chat config on 16 GB cards, the extra slots hold 32,768, 8,192 and 8,192 positions. A short prompt that comes
@@ -999,12 +1234,12 @@ GEMM read only 3.5 % faster at a KL of 0.063, so the P100 build has no such swit
   questions read in 160 ms each and answered alongside it). Two conversations longer than the large extra slot take turns:
   the second one's prompt, or its reply once its slot is full, waits for the first one's reply to end (Strata's server, taught
   by `setup.sh`, retries for up to ~40 minutes, a try a second). A fifth conversation waits for a free slot.
-- One conversation writes a little slower than on `strata-split-2` right after a long read (129 against 133 tok/s) and at
-  137k of context (116 against 124); everywhere else it is as fast or faster.
+- 404 Engine's writing kernels run for one conversation on two P100; several at once use them in part, other cards not at all.
 - Two cards only.
 
 ## Credits
 
-[Strata](https://github.com/Niko1221/Strata)'s server and engine protocol serve q4e; the split engine of
+**[404 Engine](https://github.com/junkgpulab/404-engine)** by **Junk GPU Lab** (MIT): the writing kernels of 30 Dec 2026
+([more](#the-writing-kernels-of-404-engine-30-dec-2026)). [Strata](https://github.com/Niko1221/Strata)'s server and engine protocol serve q4e; the split engine of
 [sFNX](https://github.com/johnfink8/sfnx) and Strata showed what two cards can do together on one layer. llama.cpp is the
 reference q4e is checked against.
