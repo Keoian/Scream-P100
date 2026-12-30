@@ -991,6 +991,11 @@ exercises with unit tests, two rounds, temperature 0.2.
 | Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
 | **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
 
+**404 Engine's writing kernels** (30 Dec 2026): `Q4E_ON=joint,kdense,khead,leap,moetg,rt1`. `joint`'s 56 blocks wait for each other and GP102 has
+30 SMs, so this build puts two of them on an SM (`__launch_bounds__(608, 2)`, 48 registers a thread). Inside the engine, 300 tokens, the same bits:
+story 135.5 → 153.7 tokens/s, Italian 123.0 → 138.7, code 159.0 → 185.2. `gdns` is slower with two blocks an SM and stays off.
+Outside the `#ifdef` this adds one condition on the number of SMs, which 56 SMs always pass; the P100's kernels are the ones from before.
+
 Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
 fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
