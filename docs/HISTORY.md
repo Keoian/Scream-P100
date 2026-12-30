@@ -106,6 +106,15 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **30 Dec 2026:** 🔆 **Muse Glimmer 1.5 writes 18 % faster at the same 125 W, after ideas of Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine).** Two P100, 16 prompts that had no part in the
+  tuning: 84.5 -> **100.1 tok/s** on average (the slowest 54 -> 65, the fastest 116 -> 146), without drafts 52 -> **59**. Through the server new code 118 -> **139**, a file edit 162 -> **196**. Reading is the same, to the bit.
+    - **From 404 Engine:** the next weights are asked for before the present ones are multiplied; fewer launches (8 a layer instead of 11), with no more code a window than an SM keeps; and the noise a sampled reply
+      shares with its drafts, which is their file. The kernels are written anew, for this model is dense and has other layers.
+    - **Ours:** a window's attention in one launch instead of four, half the bytes between the cards (15-bit integers under a common power of two), one f16 chain a sub-block of weights, the drafter through the same kernels.
+    - **As close to llama.cpp as before:** a mean KL of 0.0017 over 106 places of three texts (0.0016 with the kernels of 22 Dec), the same most likely token at 103 of them (104). The last bits are other ones: 5 of 16 greedy
+      replies are the old ones to the last letter, the rest part from them between tokens 66 and 303. With drafts and without them the tokens are the same, and a token's bits do not depend on its window.
+    - A card with fewer than 56 SMs (Quadro P5000) keeps the launches of 22 Dec; `MG_NW=0` brings them back on a P100.
+    - [How it works](../engine-mg/README.md#writing-after-404-engines-ideas-30-dec-2026), [what is whose](../NOTICE.md). Thank you, **Junk GPU Lab**!
 - **30 Dec 2026:** 🌀 **Mistral 5 Nano writes 11 % faster at the same 125 W, with what we learned from Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine).** Server, two P100, context 512k: new code 138 / 140 ->
   **153 / 156 tok/s**, prose 111 / 127 -> 119 / 133, another language 122 / 124 -> 131 / 132, a file edited 164 / 163 -> **185 / 174**, 16 sampled replies +11 % on average. Every greedy reply and all 360 logit vectors of our test are the same
   as before; a sampled reply has other words for the same seed. Reading stays at 1,700. Half of this model's experts are in RAM and its layers are others, so no kernel of 404 Engine fits here, but their ideas do:
