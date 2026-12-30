@@ -2022,6 +2022,14 @@ struct Engine {
                          tables_pin() ? ", PLE's page-locked" : "",
                          (tok_embd->nbytes + ple_tab->nbytes) / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        } else {
+            // PLE's rows are read at random: without this each missing one brings in the kernel's read-ahead (128 KiB) around it.
+            // A hint: the same bytes, and nothing is lost where the kernel ignores it.
+            const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE), lo = (uintptr_t) ple_data / page * page;
+            const int rc = madvise((void*) lo, (uintptr_t) ple_data + ple_tab->nbytes - lo, MADV_RANDOM);
+            ple_file = true;
+            std::fprintf(stderr, "q4e: Q4E_TABLES_RAM=0: PLE's table (%.1f GB) read from its file, %s\n", ple_tab->nbytes / 1e9,
+                         rc ? "with the kernel's read-ahead" : "a row at a time");
         }
         ple_mult = g.ua("qwen4exp.ple.layer_multipliers");
         ple_off = g.ua("qwen4exp.ple.head_offsets");
@@ -5157,6 +5165,7 @@ struct Engine {
             auto& h = slot_hist(s);
             if ((int) h.size() + lay[s] > scap(s)) throw std::runtime_error("q4e: a slot is full");
             pos[(size_t) s] = (int) h.size(), mpos[(size_t) s] = (int) h.size() + 1;
+            ple_ask(toks + row, lay[s], h);
             for (int j = 0; j < lay[s]; ++j, ++row) {
                 emb_row(toks[row], (int) h.size(), k[0].h_wemb + row * N, s);
                 ple_rows(toks[row], k[0].h_wple + row * N, h);
@@ -5386,6 +5395,7 @@ struct Engine {
         Acc accw{t_win, n_win};
         const auto wt0 = std::chrono::steady_clock::now();
         if (T < 1 || T > TMAX) throw std::runtime_error("q4e: window size");
+        ple_ask(toks, T, hist);
         for (int t = 0; t < T; ++t) {
             emb_row(toks[t], pos0 + t, k[0].h_wemb + t * N);
             ple_rows(toks[t], k[0].h_wple + t * N);
@@ -5815,6 +5825,47 @@ struct Engine {
         }
     }
 
+    // Q4E_TABLES_RAM=0: a row that is not in the page cache is a read from the disk, and ple_rows would wait for them one at a time.
+    // This asks for the rows of n tokens after history h at once (MADV_WILLNEED starts the reads and returns), so they overlap; the
+    // rows are the ones ple_rows takes, and a hint changes no byte. With the table in the engine's own memory: nothing.
+    bool ple_file = false;
+    std::vector<uintptr_t> ple_pages;
+    void ple_ask(const int* toks, int n, const std::vector<int>& h) {
+        if (!ple_file) return;
+        const long nh = (long) h.size();
+        auto at = [&](long i) {
+            const int t = i < 0 ? -1 : i < nh ? h[(size_t) i] : toks[i - nh];
+            return t >= IMAGE_TOK ? ple_image : t;
+        };
+        static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+        const size_t rb = ple_tab->row_bytes();
+        ple_pages.clear();
+        for (long p = nh; p < nh + n; ++p) {
+            int ctx[3] = {at(p), 0, 0};
+            bool cut = false;
+            for (int s = 1; s < 3; ++s) {
+                const int t = cut ? -1 : at(p - s);
+                cut = cut || t < 0 || t == ple_eos;
+                ctx[s] = cut ? ple_eos : t;
+            }
+            for (int m = 2; m <= 3; ++m) {
+                uint64_t mixed = (uint64_t) (int64_t) ctx[0] * ple_mult[0];
+                for (int j = 1; j < m; ++j) mixed ^= (uint64_t) (int64_t) ctx[j] * ple_mult[j];
+                for (int gi = 0; gi < 8; ++gi) {
+                    const int hd = (m - 2) * 8 + gi;
+                    const uintptr_t a = (uintptr_t) (ple_data + (mixed % ple_voc[hd] + ple_off[hd]) * rb);
+                    for (uintptr_t q = a / page * page; q < a + rb; q += page) ple_pages.push_back(q);
+                }
+            }
+        }
+        std::sort(ple_pages.begin(), ple_pages.end());
+        for (size_t i = 0; i < ple_pages.size();) {   // neighbouring pages in one call
+            size_t j = i + 1;
+            while (j < ple_pages.size() && ple_pages[j] <= ple_pages[j - 1] + page) ++j;
+            madvise((void*) ple_pages[i], ple_pages[j - 1] + page - ple_pages[i], MADV_WILLNEED);
+            i = j;
+        }
+    }
     void ple_rows(int tok, float* e) { ple_rows(tok, e, hist); }
     void ple_rows(int tok, float* e, const std::vector<int>& h) {
         // the token and its two predecessors; an EOS (or the sequence start) cuts the window; an image cell is the image token
@@ -5927,6 +5978,7 @@ struct Engine {
         if (!use_graph && MAXPOS > DENSE_MAX)   // Q4E_PROF past DENSE_MAX: windows only (--window)
             throw std::runtime_error("q4e: without graphs a token alone is dense: the context is at most " + std::to_string(DENSE_MAX));
         emb_row(tok, pos, k[0].h_emb);
+        ple_ask(&tok, 1, hist);
         ple_rows(tok, k[0].h_pe);
         std::memcpy(k[1].h_emb, k[0].h_emb, N * 4);
         std::memcpy(k[1].h_pe, k[0].h_pe, N * 4);

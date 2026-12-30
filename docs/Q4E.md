@@ -618,7 +618,7 @@ the P100's kernels and bits.
 | `Q4E_PARK_CHECK` | 0 | (30 Dec, a test) 1: every parked piece is summed when it is parked and when it comes back; differences are counted in the log |
 | `Q4E_PARK_THREADS` | 8, or half the machine's | (30 Dec) threads a card for the copies in RAM |
 | `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path. For a machine short of RAM. On our cards (29 Dec 2026) parking a 27k-token conversation (435 MB a card) takes 1.4 s where the pool's memory is used for the first time and 0.14-0.17 s after that; page-locked 0.12 s |
-| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping |
+| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping, a row at a time without read-ahead, all rows of a window or a chunk asked for at once (30 Dec: a Q8_0 table of 21.8 GB on a SATA SSD, 48 GB of RAM: new text 39-89 -> 169-293 tok/s, a first read of 38.8k tokens ~390 -> ~1,410) |
 | `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | no limit (32768 before 30 Dec) | prompts of up to this many positions are parked as read |
