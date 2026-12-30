@@ -151,10 +151,13 @@ struct Serve : q4e::ServeEngine {
     std::shared_ptr<Park::Conv> from_disk(const std::string& path) {
         const auto e = pd.load(path, [&](int kind, const std::vector<int>& toks) {
             Park::Ram r;
-            while (!(r = pk.take(kind)) && pk.drop_one(toks, nullptr, nullptr)) {}
+            while (!(r = pk.take(kind)) && pk.drop_one(toks, nullptr, nullptr))
+                if (link && std::find(pk.conv.begin(), pk.conv.end(), link) == pk.conv.end()) {   // the one just parked had to go too: its memory is free once nothing here holds it
+                    link.reset();
+                    for (Snap& s : snaps) s.ram.reset();
+                }
             return r;
         });
-        if (link && std::find(pk.conv.begin(), pk.conv.end(), link) == pk.conv.end()) link.reset();
         if (e) pk.conv.push_back(e);
         return e;
     }
@@ -282,6 +285,7 @@ struct Serve : q4e::ServeEngine {
         std::string file;   // one on disk that holds well more of it
         int kd = std::max(own, k) + pk.min_gain - 1;
         for (ParkDisk::File& f : pd.files) {
+            if (f.rows.size() * pk.bytes[0] + f.snaps.size() * pk.bytes[1] > pk.budget) continue;   // (written with a larger DS4_PARK_MIB: it would only throw the others out)
             const int s = Park::common(f.toks, ids, n - 1), i = pick(f.snaps, s, n), r = i < 0 ? 0 : std::min(s, f.snaps[(size_t) i].pos);
             if (r > kd) file = f.path, kd = r, at = i, f.used = ParkDisk::wall();
         }
