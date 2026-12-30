@@ -3621,11 +3621,11 @@ struct Engine {
     }
     // Q4E_ON=qhead (28 Dec 2026, 404 Engine; q4e_head.cuh): the winner by a pass over 4 bits a weight and the file's weights for the few rows left. The logits themselves are made when somebody asks
     static inline bool s_hout = false;
-    static bool qhead_ok(const Card& kc, int T) { return T >= 1 && T <= 5 && nsm() == 56 && kc.hq.P && on("qhead") && on("khead") && !kc.out.q8 && kc.out.type == T_Q6_K; }
+    static bool qhead_ok(const Card& kc, int T) { return T >= 1 && T <= 5 && nsm() == 56 && kc.x_fw && kc.hq.P && on("qhead") && on("khead") && !kc.out.q8 && kc.out.type == T_Q6_K; }
     void head_copies() {
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
-            if (nsm() != 56 || !on("qhead") || kc.out.q8 || kc.out.type != T_Q6_K) continue;
+            if (nsm() != 56 || !on("qhead") || !kc.x_fw || kc.out.q8 || kc.out.type != T_Q6_K) continue;
             if (!kc.hq.P) {
                 kc.hq = head_copy(kc.out.d, VOCAB / 2, nullptr, false, kc.st);
                 CK(cudaMalloc(&kc.hq_w, HEAD_WORDS * 4));
